@@ -22,8 +22,8 @@ set -uo pipefail
 # ------------------------------------------------------------
 # CONFIG
 # ------------------------------------------------------------
-WALLPAPER_SCRIPT="$HOME/Documents/bin/random-wallpaper.sh"
-WALLPAPER_LOG="$HOME/scriptlogs/wallpaper.log"
+WALLPAPER_SCRIPT="$HOME/Documents/bin/random-wallpaper4.sh"
+WALLPAPER_LOG="$HOME/.local/state/random-wallpaper/wallpaper.log"
 WALLPAPER_STDOUT="$HOME/scriptlogs/wallpaper-stdout.log"
 
 CACHE_DIR="$HOME/.cache"
@@ -354,7 +354,7 @@ if ! wallpaper_running; then
     restart_wallpaper "initial-start"
 fi
 
-watchdog_loop 
+watchdog_loop &
 WATCHDOG_PID=$!
 log "Watchdog started (PID $WATCHDOG_PID, interval=${CHECK_INTERVAL}s, threshold=${STUCK_THRESHOLD})"
 

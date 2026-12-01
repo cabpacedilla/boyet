@@ -307,6 +307,14 @@ _validate_journal_contents() {
     return 0
 }
 
+_run_identify() {
+    timeout --kill-after=2s "${IDENTIFY_TIMEOUT}s" \
+        identify \
+        -limit memory 256MiB -limit map 512MiB -limit disk 1GiB \
+        -limit width 30000 -limit height 30000 -limit area 100000000 \
+        "$@" 9>&-
+}
+
 # ============================================================
 # RECOVERY
 # ============================================================
@@ -786,14 +794,6 @@ _run_magick() {
     magick=$(_magick_driver) || return 1
     timeout --kill-after=2s "${OVERLAY_MAGICK_TIMEOUT}s" \
         "$magick" \
-        -limit memory 256MiB -limit map 512MiB -limit disk 1GiB \
-        -limit width 30000 -limit height 30000 -limit area 100000000 \
-        "$@" 9>&-
-}
-
-_run_identify() {
-    timeout --kill-after=2s "${IDENTIFY_TIMEOUT}s" \
-        identify \
         -limit memory 256MiB -limit map 512MiB -limit disk 1GiB \
         -limit width 30000 -limit height 30000 -limit area 100000000 \
         "$@" 9>&-

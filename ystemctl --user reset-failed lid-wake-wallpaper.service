@@ -1,0 +1,21 @@
+[0;1;31m×[0m lid-wake-wallpaper.service - Lid-wake wallpaper supervisor
+     Loaded: loaded (]8;;file://claiveapa/home/claiveapa/.config/systemd/user/lid-wake-wallpaper.service\/home/claiveapa/.config/systemd/user/lid-wake-wallpaper.service]8;;\; [0;1;38:5:185mdisabled[0m; preset: [0;1;38:5:185mdisabled[0m)
+    Drop-In: /usr/lib/systemd/user/service.d
+             └─]8;;file://claiveapa/usr/lib/systemd/user/service.d/10-timeout-abort.conf\10-timeout-abort.conf]8;;\
+     Active: [0;1;31mfailed[0m (Result: timeout) since Tue 2026-12-01 18:01:14 PST; 41s ago
+   Duration: 5h 21min 52.280s
+ Invocation: a9ffbbc386f5494b89879c3e2bacb17d
+   Main PID: 2592 (code=dumped, signal=ABRT)
+   Mem peak: 2.5G (swap: 56.2M)
+        CPU: 44min 6.778s
+
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Killing process 3226 (bash) with signal SIGKILL.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Killing process 422974 (sleep) with signal SIGKILL.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Killing process 423046 (variety) with signal SIGKILL.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Killing process 423130 (bwrap) with signal SIGKILL.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Killing process 423131 (bwrap) with signal SIGKILL.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Killing process 423132 (glycin-image-rs) with signal SIGKILL.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Killing process 423144 (sleep) with signal SIGKILL.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;38:5:185m[0;1;39m[0;1;38:5:185mlid-wake-wallpaper.service: Failed with result 'timeout'.[0m
+Dis 01 18:01:14 claiveapa systemd[1362]: Stopped lid-wake-wallpaper.service - Lid-wake wallpaper supervisor.
+Dis 01 18:01:14 claiveapa systemd[1362]: [0;1;39m[0;1;31m[0;1;39mlid-wake-wallpaper.service: Consumed 44min 6.778s CPU time over 2h 55min 6.823s wall clock time, 2.5G memory peak, 56.2M memory swap peak.[0m
