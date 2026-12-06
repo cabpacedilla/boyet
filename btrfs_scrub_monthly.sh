@@ -4,6 +4,9 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:
 # SSD/NVMe friendly with idle I/O priority and resume support.
 set -euo pipefail
 
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "btrfs_scrub_monthly"
+
 # --- Pre-Loop Initialization ---
 : "${LOG_DIR:=$HOME/scriptlogs}"
 : "${MOUNTPOINT:=/}"
@@ -20,13 +23,6 @@ fi
 mkdir -p "$LOG_DIR"
 LAST_RUN_FILE="$LOG_DIR/btrfs-scrub-last-run"
 LOGFILE="$LOG_DIR/btrfs-scrub-$(date +%Y-%m).log"
-
-# --- Locking Strategy (commented out) ---
-LOCK_FILE="/tmp/btrfs_scrub_monthly_$(whoami).lock"
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    exit 1
-fi
 
 # --- Helper Functions ---
 log() {
@@ -47,9 +43,7 @@ notify() {
 }
 
 cleanup() {
-    log "Daemon exiting. Releasing lock."
-    flock -u 9 2>/dev/null || true
-    exec 9>&- 2>/dev/null || true
+    log "Daemon exiting."
 }
 
 # --- Trap Handling ---
@@ -124,5 +118,5 @@ while true; do
         fi
     fi
 
-    sleep $((SLEEP_HOURS * 3600))
+    sleep $((SLEEP_HOURS * 3600)) {LOCK_FD}>&-
 done

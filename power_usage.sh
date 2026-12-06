@@ -1,27 +1,19 @@
 #!/usr/bin/env bash
 export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/bin"
 # -------------------------------------------------------------------------
-# power_usage.sh â€” Enhanced GUI Battery & Process Monitor (kdialog Version)
+# power_usage.sh — Enhanced GUI Battery & Process Monitor (kdialog Version)
 # -------------------------------------------------------------------------
 
-LOCK_FILE="/tmp/power_usage_$(whoami).lock"
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
-    exit 1
-fi
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "power_usage"
 
-echo $$ > "$LOCK_FILE"
-
-# Clean up lock file and close any open kdialogs on exit
+# Clean up any open kdialogs on exit
 cleanup() {
-    if [[ -f "$LOCK_FILE" ]] && [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]]; then
-        rm -f "$LOCK_FILE"
-    fi
-    pkill -f "kdialog --title Power" 2>/dev/null
-    flock -u 9
-    exec 9>&-
+    pkill -f "kdialog --title Power" 2>/dev/null || true
 }
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 LOG_FILE="$HOME/scriptlogs/power_usage.log"
@@ -146,11 +138,11 @@ get_top_processes() {
 main() {
     mkdir -p "$(dirname "$LOG_FILE")"
     get_system_info
-    sleep 2
+    sleep 2 {LOCK_FD}>&-
 
     while true; do
         # 1. Close any previous Power Usage dialogs to prevent stacking
-        pkill -f "kdialog --title Power" 2>/dev/null
+        pkill -f "kdialog --title Power" 2>/dev/null || true
 
         # 2. Gather Data
         bat_out=$(get_battery_info)
@@ -160,7 +152,7 @@ main() {
         IFS='|' read -r cpu mem pwr_w int_kwh cum_kwh <<< "$power_data"
         top_p=$(get_top_processes)
 
-        # 3. Format Summary (Replaced broken emojis with plain text labels)
+        # 3. Format Summary
         summary="==============================
   [POWER] STATUS: $(date '+%H:%M:%S')
 ==============================
@@ -187,7 +179,7 @@ $top_p
         fi
 
         # 6. Wait for next interval
-        sleep "$INTERVAL"
+        sleep "$INTERVAL" {LOCK_FD}>&-
     done
 }
 

@@ -133,7 +133,6 @@ STATE_DIR="${WALLPAPER_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/random-w
 HISTORY_FILE="$STATE_DIR/wallpaper_history.txt"
 RECENT_HISTORY_FILE="$STATE_DIR/wallpaper_recent.txt"
 LOGFILE="$STATE_DIR/wallpaper.log"
-LOCK_FILE="$CACHE_HOME/random_wallpaper.lock"
 
 WALLPAPER_CACHE_DIR="$CACHE_HOME/random-wallpaper"
 WALLPAPER_CURRENT="$WALLPAPER_CACHE_DIR/current.png"
@@ -246,7 +245,7 @@ _update_publish_journal_state() {
             fi
         fi
         rm -f "$tmp" 2>/dev/null || true
-        [ "$attempt" -eq 1 ] && sleep 0.1
+        [ "$attempt" -eq 1 ] && sleep 0.1 {LOCK_FD}>&-
     done
     return 1
 }
@@ -312,7 +311,7 @@ _run_identify() {
         identify \
         -limit memory 256MiB -limit map 512MiB -limit disk 1GiB \
         -limit width 30000 -limit height 30000 -limit area 100000000 \
-        "$@" 9>&-
+        "$@" {LOCK_FD}>&-
 }
 
 # ============================================================
@@ -376,7 +375,7 @@ _recover_pending_journal() {
                 return 1
             fi
             if timeout --kill-after=2s "${PLASMA_ROLLBACK_TIMEOUT}s" \
-               plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" 9>&- >/dev/null 2>&1; then
+               plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" {LOCK_FD}>&- >/dev/null 2>&1; then
                 echo "$(date) - [Recovery] rollback_pending resolved" >> "$LOGFILE"
                 [ -n "$PENDING_PREV_FILE" ] && rm -f -- "$PENDING_PREV_FILE" 2>/dev/null || true
                 if ! _clear_publish_journal; then
@@ -406,7 +405,7 @@ _recover_pending_journal() {
                     return 1
                 fi
                 if timeout --kill-after=2s "${PLASMA_ROLLBACK_TIMEOUT}s" \
-                   plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" 9>&- >/dev/null 2>&1; then
+                   plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" {LOCK_FD}>&- >/dev/null 2>&1; then
                     echo "$(date) - [Recovery] pending resolved to previous image" >> "$LOGFILE"
                     [ -n "$PENDING_PREV_FILE" ] && rm -f -- "$PENDING_PREV_FILE" 2>/dev/null || true
                     if ! _clear_publish_journal; then
@@ -478,7 +477,7 @@ _rollback_publication() {
     fi
 
     if timeout --kill-after=2s "${PLASMA_ROLLBACK_TIMEOUT}s" \
-       plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" 9>&- >/dev/null 2>&1; then
+       plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" {LOCK_FD}>&- >/dev/null 2>&1; then
         echo "$(date) - [Rollback] plasma reapply succeeded" >> "$LOGFILE"
         _PUBLISH_PENDING=false
         [ -n "$_PREV_FILE" ] && rm -f "$_PREV_FILE" 2>/dev/null || true
@@ -547,10 +546,7 @@ cleanup_on_exit() {
     fi
 
     echo "$(date) - SCRIPT EXITING (code=$ec)" >> "$LOGFILE"
-    flock -u 9 2>/dev/null || true
-    exec 9>&- 2>/dev/null || true
 }
-trap cleanup_on_exit EXIT
 
 # ============================================================
 # CONFIG VALIDATION
@@ -678,7 +674,7 @@ fi
 # ============================================================
 # DEPENDENCY CHECK
 # ============================================================
-for cmd in flock timeout curl file stat awk grep head tail shuf \
+for cmd in timeout curl file stat awk grep head tail shuf \
            mktemp df pgrep find date wc cat sed seq setsid \
            sha256sum base64 cut cp mv identify tr readlink sync; do
     command -v "$cmd" >/dev/null 2>&1 || {
@@ -728,11 +724,9 @@ fi
 # ============================================================
 # LOCK
 # ============================================================
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    echo "$(date) - Another instance is already running. Exiting." >> "$LOGFILE"
-    exit 0
-fi
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "random-wallpaper"
+_LOCK_EXIT_HOOK=cleanup_on_exit
 
 rotate_log
 
@@ -796,14 +790,14 @@ _run_magick() {
         "$magick" \
         -limit memory 256MiB -limit map 512MiB -limit disk 1GiB \
         -limit width 30000 -limit height 30000 -limit area 100000000 \
-        "$@" 9>&-
+        "$@" {LOCK_FD}>&-
 }
 
 interruptible_sleep() {
     local secs="$1" i
     for ((i = 0; i < secs; i++)); do
         [ "$SIGNAL_EXIT_CODE" -ne 0 ] && return 0
-        sleep 1
+        sleep 1 {LOCK_FD}>&-
     done
 }
 
@@ -1067,7 +1061,7 @@ _download_bounded() {
             set -o pipefail
             curl -sSL --fail --proto "=https" --proto-redir "=https" \
                 --connect-timeout "$1" "$2" | head -c "$3" > "$4"
-        ' _ "$connect_timeout" "$url" "$read_limit" "$outfile" 9>&- 2>/dev/null || rc=$?
+        ' _ "$connect_timeout" "$url" "$read_limit" "$outfile" {LOCK_FD}>&- 2>/dev/null || rc=$?
     local size
     size=$(stat -c%s "$outfile" 2>/dev/null || echo 0)
     [[ "$size" =~ ^[0-9]+$ ]] || size=0
@@ -1086,7 +1080,7 @@ _download_api_bounded() {
                 set -o pipefail
                 curl -sS --fail --proto "=https" --proto-redir "=https" \
                     --max-time "$1" -K - | head -c "$2" > "$3"
-            ' _ "$total_timeout" "$read_limit" "$outfile" 9>&- 2>/dev/null || rc=$?
+            ' _ "$total_timeout" "$read_limit" "$outfile" {LOCK_FD}>&- 2>/dev/null || rc=$?
     local size
     size=$(stat -c%s "$outfile" 2>/dev/null || echo 0)
     [[ "$size" =~ ^[0-9]+$ ]] || size=0
@@ -1161,7 +1155,7 @@ cleanup_probes() {
             kill -TERM -"$pid" 2>/dev/null || true
             kill -TERM  "$pid" 2>/dev/null || true
         done
-        sleep 0.2
+        sleep 0.2 {LOCK_FD}>&-
         for pid in "${_PROBE_PIDS[@]}"; do
             kill -KILL -"$pid" 2>/dev/null || true
             kill -KILL  "$pid" 2>/dev/null || true
@@ -1208,7 +1202,7 @@ check_internet() {
                 ${extra[@]+"${extra[@]}"} -H "User-Agent: Mozilla/5.0" "$3" >/dev/null 2>&1; then
                 echo ok > "$4/result_$5"
             fi
-        ' _ "$INTERNET_CHECK_TIMEOUT" "$resolve" "$ep" "$tmpdir" "$i" 9>&- &
+        ' _ "$INTERNET_CHECK_TIMEOUT" "$resolve" "$ep" "$tmpdir" "$i" {LOCK_FD}>&- &
         _PROBE_PIDS+=($!)
         i=$((i + 1))
     done
@@ -1218,7 +1212,7 @@ check_internet() {
         for f in "$tmpdir"/result_*; do
             if [ -f "$f" ] && [ "$(cat "$f" 2>/dev/null)" = "ok" ]; then success=0; break 2; fi
         done
-        sleep 0.2
+        sleep 0.2 {LOCK_FD}>&-
     done
     cleanup_probes
     _internet_last_check=$now; _internet_last_result=$success
@@ -1263,12 +1257,12 @@ stop_variety() {
     while IFS= read -r pid; do
         [ -n "$pid" ] && kill -TERM "$pid" 2>/dev/null && killed_any=true
     done <<< "$pids"
-    for i in $(seq 1 15); do sleep 0.2; [ -z "$(variety_pids)" ] && break; done
+    for i in $(seq 1 15); do sleep 0.2 {LOCK_FD}>&-; [ -z "$(variety_pids)" ] && break; done
     pids=$(variety_pids)
     if [ -n "$pids" ]; then
         echo "$(date) - Variety did not stop after 3s; SIGKILL" >> "$LOGFILE"
         while IFS= read -r pid; do [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null; done <<< "$pids"
-        sleep 0.3
+        sleep 0.3 {LOCK_FD}>&-
     fi
     if [ -z "$(variety_pids)" ]; then
         echo "$(date) - Stopped Variety" >> "$LOGFILE"; return 0
@@ -1280,9 +1274,9 @@ stop_variety() {
 
 _restore_variety_verified() {
     local attempts=6 interval_s=0.4 i
-    variety --next >/dev/null 2>&1 9>&- &
+    variety --next >/dev/null 2>&1 {LOCK_FD}>&- &
     for ((i = 0; i < attempts; i++)); do
-        sleep "$interval_s"
+        sleep "$interval_s" {LOCK_FD}>&-
         if [ -n "$(variety_pids)" ]; then _VARIETY_PAUSED_BY_SCRIPT=false; return 0; fi
     done
     return 1
@@ -1306,7 +1300,7 @@ _ensure_variety_running() {
 use_variety() {
     command -v variety >/dev/null 2>&1 || { echo "$(date) - Variety not installed" >> "$LOGFILE"; return 1; }
     [ -z "$(variety_pids)" ] && { start_variety || return 1; }
-    if variety --next >/dev/null 2>&1 9>&-; then
+    if variety --next >/dev/null 2>&1 {LOCK_FD}>&-; then
         echo "$(date) - Variety rotated" >> "$LOGFILE"; return 0
     fi
     echo "$(date) - Variety rotation failed" >> "$LOGFILE"; return 1
@@ -1553,7 +1547,7 @@ load_recent_history() {
         if [[ "$_l" == *$'\t'* ]]; then _h="${_l#*$'\t'}"; else _h=""; fi
         [ -z "$_s" ] && { discarded=$((discarded+1)); continue; }
         if [ -n "$_h" ] && ! [[ "$_h" =~ ^[0-9a-f]{64}$ ]]; then
-            discarded=$((discarded+1)); continue
+            discarded=$((discarded+1)); continue;
         fi
         valid_ordered+=("$_l")
     done
@@ -1729,7 +1723,7 @@ _publish_wallpaper() {
     # ---- 9. Apply to Plasma ----
     local plasma_ok=false
     if timeout --kill-after=2s "${PLASMA_APPLY_TIMEOUT}s" \
-       plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" 9>&- >/dev/null 2>&1; then
+       plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" {LOCK_FD}>&- >/dev/null 2>&1; then
         plasma_ok=true
     fi
 
@@ -1801,7 +1795,7 @@ fetch_deviantart() {
         fi
         URL_LIST=$(timeout --kill-after=5s "${DEVIOUSQ_TIMEOUT}s" deviousq \
             --medium image --rating nonadult --return-field content_url \
-            --limit "$SEARCH_LIMIT" "$current_category" 2>/dev/null \
+            --limit "$SEARCH_LIMIT" "$current_category" {LOCK_FD}>&- 2>/dev/null \
             | head -c "$DEVIOUSQ_MAX_OUTPUT_BYTES"
             exit "${PIPESTATUS[0]}")
         local exit_code=$?

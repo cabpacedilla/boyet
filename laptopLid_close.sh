@@ -15,6 +15,9 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:
 
 set -o pipefail
 
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "laptopLid_close"
+
 # ---------- Initialisation ----------
 UDEV_PID=""
 BUSCTL_PID=""
@@ -24,26 +27,19 @@ if [[ $EUID -eq 0 ]]; then
     exit 1
 fi
 
-# ---------- Single instance lock ----------
 if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" ]]; then
     echo "ERROR: XDG_RUNTIME_DIR unavailable" >&2
     exit 1
 fi
-
-LOCK_FILE="$XDG_RUNTIME_DIR/$(basename "$0" .sh).lock"   # dynamic name
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    echo "ERROR: Another instance is running." >&2
-    exit 1
-fi
-printf '%s\n' "$$" >&9
 
 cleanup() {
     # Kill the entire process group of each monitor (kills child processes too)
     [[ -n "$UDEV_PID" ]] && kill -TERM -"$UDEV_PID" 2>/dev/null || true
     [[ -n "$BUSCTL_PID" ]] && kill -TERM -"$BUSCTL_PID" 2>/dev/null || true
 }
-trap cleanup EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 # ---------- Lid state: D-Bus (systemd-logind) with fallback ----------
 get_lid_state() {
@@ -87,7 +83,7 @@ check_and_lock() {
         if hdmi_connected; then
             return
         fi
-        sleep 0.5
+        sleep 0.5 {LOCK_FD}>&-
     done
 
     # No external display – lock the session via systemd
@@ -106,7 +102,7 @@ check_and_lock
             check_and_lock
         fi
     done
-) &
+) {LOCK_FD}>&- &
 UDEV_PID=$!
 
 # 2. D-Bus lid events (native systemd signals)
@@ -116,7 +112,7 @@ UDEV_PID=$!
             check_and_lock
         fi
     done
-) &
+) {LOCK_FD}>&- &
 BUSCTL_PID=$!
 
 # ---------- Wait for background processes ----------

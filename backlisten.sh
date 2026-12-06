@@ -1,25 +1,15 @@
 #!/usr/bin/env bash
 export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/bin"
 
-LOCK_FILE="/tmp/backlisten_$(whoami).lock"
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
-    exit 1
-fi
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "backlisten"
 
-# Store our PID
-echo $$ > "$LOCK_FILE"
-
-# Enhanced cleanup that only removes our PID file
 cleanup() {
-    # Only remove if it's our PID (prevents removing another process's lock)
-    if [[ -f "$LOCK_FILE" ]] && [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]]; then
-        rm -f "$LOCK_FILE"
-    fi
-    flock -u 9
-    exec 9>&-
+    :
 }
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 SCRIPT_NAME="checkservices.sh"
@@ -45,11 +35,11 @@ while true; do
         if [ -x "$SCRIPT_PATH" ]; then
             "$SCRIPT_PATH" > /dev/null 2>&1 &
             notify-send -t 10000 --app-name "✅ Check services" "checkservices started." &
-            sleep 5
+            sleep 5 {LOCK_FD}>&-
         else
             notify-send --app-name "⚠️ Check services" "checkservices script not found or not executable!" &
         fi
     fi
 
-    sleep "$COOLDOWN"
+    sleep "$COOLDOWN" {LOCK_FD}>&-
 done

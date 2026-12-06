@@ -7,33 +7,22 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:
 # from ~/Documents/screensaver/ during idle time.
 # ============================================================================
 
-# --- Process Lock (Prevent multiple instances) ---
-LOCK_FILE="/tmp/run-screensaver_$(whoami).lock"
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "run-screensaver"
+
 IDLE_STATUS_FILE="/tmp/sway_idle_status"
 
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
-    exit 0  # Already running, exit silently
-fi
-
-echo $$ > "$LOCK_FILE"
-
 # --- Cleanup on exit ---
-# Removes lock file, kills swayidle, removes idle status file
+# Kills swayidle and removes idle status file
 cleanup() {
-    if [[ -f "$LOCK_FILE" ]] && [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]]; then
-        rm -f "$LOCK_FILE"
-    fi
-
     # Item 7: kill any swayidle we started
-    pkill -f "swayidle" 2>/dev/null
+    pkill -f "swayidle" 2>/dev/null || true
 
     # Item 8: remove the idle status file
-    rm -f "$IDLE_STATUS_FILE" 2>/dev/null
-
-    flock -u 9 2>/dev/null || true
-    exec 9>&- 2>/dev/null || true
+    rm -f "$IDLE_STATUS_FILE" 2>/dev/null || true
 }
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 # --- Environment Setup ---
@@ -83,7 +72,7 @@ check_idle_status() {
         if [[ "$idle_status" == "idle" ]]; then
             # Start screensaver in background
             if [[ -f "$SCREENSAVER_SCRIPT" ]]; then
-                "$SCREENSAVER_SCRIPT" &
+                "$SCREENSAVER_SCRIPT" {LOCK_FD}>&- &
             else
                 echo "$(date) - ERROR: Screensaver script not found: $SCREENSAVER_SCRIPT" >> "$LOGFILE"
             fi
@@ -93,15 +82,15 @@ check_idle_status() {
             current_count=$(pgrep -c -f "screensaver-" 2>/dev/null || echo 0)
 
             if [ "$current_count" -gt 1 ]; then
-                pkill -o -f "screensaver-" 2>/dev/null
+                pkill -o -f "screensaver-" 2>/dev/null || true
                 echo "$(date) - Transition complete: New screensaver active, old one killed." >> "$LOGFILE"
             elif [ "$current_count" -eq 1 ]; then
                 echo "$(date) - First run: Initial screensaver started." >> "$LOGFILE"
             fi
         else
             # System is ACTIVE: Stop all screensaver processes
-            pkill -9 -f "random-screensaver.sh" 2>/dev/null
-            pkill -9 -f "screensaver-" 2>/dev/null
+            pkill -9 -f "random-screensaver.sh" 2>/dev/null || true
+            pkill -9 -f "screensaver-" 2>/dev/null || true
             echo "$(date) - System active: All screensavers stopped." >> "$LOGFILE"
         fi
     fi
@@ -116,9 +105,9 @@ while true; do
 
     if [[ "$video_status" == "playing" ]]; then
         # Video is playing → disable idle detection
-        pkill -f "swayidle" 2>/dev/null
-        pkill -9 -f "random-screensaver.sh" 2>/dev/null
-        pkill -9 -f "screensaver-" 2>/dev/null
+        pkill -f "swayidle" 2>/dev/null || true
+        pkill -9 -f "random-screensaver.sh" 2>/dev/null || true
+        pkill -9 -f "screensaver-" 2>/dev/null || true
         echo "active" > "$IDLE_STATUS_FILE"
         echo "$(date) - Video playing, idle detection disabled" >> "$LOGFILE"
     else
@@ -126,12 +115,12 @@ while true; do
         if ! pgrep -f "swayidle" > /dev/null; then
             swayidle -w \
                 timeout $((IDLE_TIMEOUT * 60)) "echo idle > $IDLE_STATUS_FILE" \
-                resume "echo active > $IDLE_STATUS_FILE && $RESUME_HANDLER_SCRIPT" &
+                resume "echo active > $IDLE_STATUS_FILE && $RESUME_HANDLER_SCRIPT" {LOCK_FD}>&- &
             echo "$(date) - swayidle started (video stopped)" >> "$LOGFILE"
         fi
         # Check idle status to start/stop screensavers
         check_idle_status
     fi
 
-    sleep $SLEEP_TIMEOUT
+    sleep $SLEEP_TIMEOUT {LOCK_FD}>&-
 done

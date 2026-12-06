@@ -3,7 +3,7 @@
 #
 # Design:
 #   - Polling loop; no reliance on sysfs inotify.
-#   - Persistent flock; never unlink the lock file.
+#   - Persistent flock via shared lock.sh library; never unlink the lock file.
 #   - Refresh and validate max_brightness on every iteration.
 #   - Rate-limited error logging; suppressed count flushed once on exit.
 #   - Exit on missing sysfs files; systemd supervises recovery.
@@ -15,12 +15,14 @@ set -uo pipefail
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$HOME/.local/bin:$HOME/bin"
 
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "autobrightness"
+
 readonly TARGET_PERCENT=90
 readonly POLL_INTERVAL=2
 readonly ERROR_LOG_INTERVAL=60
 
 readonly STATE_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}"
-readonly LOCK_FILE="$STATE_DIR/autobrightness.lock"
 readonly LOG_FILE="$HOME/scriptlogs/autobrightness.log"
 
 # ---------- directories ----------
@@ -42,8 +44,8 @@ flush_suppress() {
 }
 
 trap 'flush_suppress' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+trap 'flush_suppress; exit 130' INT
+trap 'flush_suppress; exit 143' TERM
 
 log() {
     flush_suppress
@@ -79,26 +81,12 @@ if [[ ! "$POLL_INTERVAL" =~ ^[0-9]+$ ]] ||
 fi
 
 # ---------- dependencies ----------
-for cmd in brightnessctl flock; do
+for cmd in brightnessctl; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
         log "FATAL: required command not found: $cmd"
         exit 1
     fi
 done
-
-# ---------- single-instance lock ----------
-# Keep the lock file permanently. Closing fd 9 releases the lock.
-# Never unlink the path: that would allow a second instance to create
-# a new inode and lock that instead.
-if ! exec 9>"$LOCK_FILE"; then
-    log "FATAL: cannot open lock file: $LOCK_FILE"
-    exit 1
-fi
-
-if ! flock -n 9; then
-    log "Another instance is already running; exiting."
-    exit 1
-fi
 
 # ---------- device discovery ----------
 DEVICE=""
@@ -182,6 +170,6 @@ check_and_correct() {
 check_and_correct || true
 
 while true; do
-    sleep "$POLL_INTERVAL"
+    sleep "$POLL_INTERVAL" {LOCK_FD}>&-
     check_and_correct || true
 done

@@ -5,26 +5,15 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:
 # Logs to ~/scriptlogs/login-monitor.log and sends desktop notifications
 # Requires: libnotify (notify-send command)
 
-LOCK_FILE="/tmp/login_monitor_$(whoami).lock"
-
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
-    exit 1
-fi
-
-# Store our PID
-echo $$ > "$LOCK_FILE"
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "login_monitor"
 
 cleanup() {
-    # Only remove if it's our PID
-    if [[ -f "$LOCK_FILE" ]] && [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]]; then
-        rm -f "$LOCK_FILE"
-    fi
-
-    flock -u 9
-    exec 9>&-
+    :
 }
 
+trap 'exit 130' INT
+trap 'exit 143' TERM
 trap cleanup EXIT
 
 LOGFILE="$HOME/scriptlogs/login-monitor.log"
@@ -62,14 +51,14 @@ send_alert() {
     local MSG="$2"
     local URGENCY="$3"
 
-    timeout 2 notify-send "$TITLE" "$MSG" -u "$URGENCY" 2>/dev/null &
+    timeout 2 notify-send "$TITLE" "$MSG" -u "$URGENCY" 2>/dev/null {LOCK_FD}>&- &
 
     echo "[$(date '+%F %T')] [$TITLE] $MSG" >> "$LOGFILE"
 }
 
 echo "[$(date '+%F %T')] Starting login monitor..." | tee -a "$LOGFILE"
 
-timeout 2 notify-send "Login Monitor" "Starting login monitor..." 2>/dev/null &
+timeout 2 notify-send "Login Monitor" "Starting login monitor..." 2>/dev/null {LOCK_FD}>&- &
 
 # Restart automatically if journalctl exits
 while true; do
@@ -296,9 +285,9 @@ while true; do
 
             send_alert "⚠️ su Failure" "$MSG" critical
         fi
-    done
+    done {LOCK_FD}>&-
 
     echo "[$(date '+%F %T')] journalctl disconnected, restarting..." | tee -a "$LOGFILE"
 
-    sleep 2
+    sleep 2 {LOCK_FD}>&-
 done
