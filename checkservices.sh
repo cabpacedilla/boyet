@@ -7,7 +7,7 @@ set -o pipefail
 set -u
 
 # --- Secure lock ---
-source "$HOME/.local/lib/linux-automation/lock.sh"
+source "$HOME/.local/lib/linux-automation/lock.sh" || { echo "checkservices: cannot load lock.sh" >&2; exit 2; }
 require_lock "checkservices"
 
 # --- Runtime state for process-ownership records ---
@@ -97,7 +97,7 @@ write_record() {
 # correct for the kill path — but callers must not assume success implies
 # the workload is running.
 validate_record() {
-    local name=$1 file pid pgid starttime bid comm k v cur_pgid
+    local name=$1 file pid="" pgid="" starttime="" bid="" comm="" k v cur_pgid
     file="$STATE_DIR/${name}.record"
     [[ -r $file ]] || return 1
     while IFS='=' read -r k v; do
@@ -123,6 +123,7 @@ validate_record() {
 # Delete records whose pid is gone or whose boot_id differs from this boot.
 sweep_stale_records() {
     local rec pid bid cur_bid
+    [[ -d $STATE_DIR ]] || return 0
     cur_bid=$(current_boot_id) || return 1
     for rec in "$STATE_DIR"/*.record; do
         [[ -f $rec ]] || continue
@@ -202,7 +203,7 @@ _internet_last_result=1        # 1 = offline, 0 = online (start pessimistic)
 check_internet() {
     local now
     now=$(date +%s)
-    
+
     # --- Cache: if we checked recently and were online, trust it ---
     if [ "$_internet_last_result" -eq 0 ]; then
         local age=$((now - _internet_last_check))
@@ -210,34 +211,34 @@ check_internet() {
             return 0
         fi
     fi
-    
+
     # --- Fast DNS check first (cheap, catches most failures) ---
-    if ! timeout "$INTERNET_DNS_TIMEOUT" getent hosts one.one.one.one {LOCK_FD}>&- >/dev/null 2>&1; then
+    if ! timeout "$INTERNET_DNS_TIMEOUT" getent hosts one.one.one.one >/dev/null 2>&1; then
         # DNS failed — but try a hardcoded IP to distinguish DNS vs. no route
         if ! timeout "$INTERNET_DNS_TIMEOUT" curl -fsI \
                 --connect-timeout 2 --max-time 3 \
-                "https://1.1.1.1" {LOCK_FD}>&- >/dev/null 2>&1; then
+                "https://1.1.1.1" >/dev/null 2>&1; then
             _internet_last_check=$now
             _internet_last_result=1
             return 1
         fi
     fi
-    
+
     # --- Parallel endpoint checks ---
     local endpoints=(
         "https://1.1.1.1"                    # Cloudflare DNS (IP, no DNS needed)
         "https://www.google.com/generate_204" # Google 204 (tiny response)
         "https://www.cloudflare.com/cdn-cgi/trace"
     )
-    
+
     local pids=()
     local tmpdir
     tmpdir=$(mktemp -d) || { _internet_last_check=$now; _internet_last_result=1; return 1; }
-    
+
     local i=0
     for endpoint in "${endpoints[@]}"; do
         (
-			exec {LOCK_FD}>&-
+            exec {LOCK_FD}>&-
             if curl -fsI \
                 --connect-timeout 2 \
                 --max-time "$INTERNET_CHECK_TIMEOUT" \
@@ -250,19 +251,19 @@ check_internet() {
         pids+=($!)
         i=$((i + 1))
     done
-    
+
     # Wait for any to succeed
     local success=1
-    for _ in $(seq 1 "$INTERNET_CHECK_TIMEOUT"); do
+    for _ in $(seq 1 $(( INTERNET_CHECK_TIMEOUT * 2 ))); do
         for f in "$tmpdir"/result_*; do
             if [ -f "$f" ] && [ "$(cat "$f")" = "ok" ]; then
                 success=0
                 break 2
             fi
         done
-        sleep 0.5 {LOCK_FD}>&-
+        sleep 0.5
     done
-    
+
     # Clean up — guard empties and the tmpdir.
     if (( ${#pids[@]} )); then
         kill "${pids[@]}" 2>/dev/null || true
@@ -275,22 +276,42 @@ check_internet() {
     return $success
 }
 
-# Mutates the caller's ACTIVE_SCRIPTS: removes each offline-only script by
-# exact match and requests termination of any running instance.
+find_script_pids() {
+    local script_path=$1
+    local raw_pid ppid
+    local -a raw_pids filtered=()
+    local -A matched=()
+
+    mapfile -t raw_pids < <(pgrep -f "bash $script_path" 2>/dev/null || true)
+    for raw_pid in "${raw_pids[@]}"; do
+        [[ $raw_pid =~ ^[0-9]+$ ]] || continue
+        [[ $raw_pid == "$$" || $raw_pid == "${BASHPID:-}" ]] && continue
+        matched[$raw_pid]=1
+    done
+
+    # A forked subshell (background job, pipeline stage) keeps its parent's command
+    # line, so pgrep -f matches it too. An instance is a match whose parent is not
+    # itself a match; otherwise every script with a subshell looks like two copies.
+    for raw_pid in "${!matched[@]}"; do
+        ppid=$(ps -o ppid= -p "$raw_pid" 2>/dev/null | tr -d ' ')
+        [[ -n $ppid && -n ${matched[$ppid]:-} ]] && continue
+        filtered+=("$raw_pid")
+    done
+
+    if (( ${#filtered[@]} )); then
+        printf '%s\n' "${filtered[@]}"
+    fi
+}
+
+# Terminates running instances of offline-only scripts.
 # Sends SIGTERM, escalating to SIGKILL only if the target survives the grace window.
 kill_internet_scripts() {
-    local script script_path pid s i rec rec_pid rec_pgid target
-    local -a pids next
+    local script script_path pid i rec rec_pid rec_pgid target
+    local -a pids
 
     for script in "${INTERNET_REQUIRED[@]}"; do
-        next=()
-        for s in "${ACTIVE_SCRIPTS[@]}"; do
-            [[ $s == "$script" ]] || next+=("$s")
-        done
-        ACTIVE_SCRIPTS=("${next[@]}")
-
         script_path="$HOME/Documents/bin/${script}.sh"
-        mapfile -t pids < <(pgrep -f -x "bash $script_path" 2>/dev/null)
+        mapfile -t pids < <(find_script_pids "$script_path")
         (( ${#pids[@]} )) || continue
 
         for pid in "${pids[@]}"; do
@@ -306,12 +327,14 @@ kill_internet_scripts() {
                 continue
             fi
 
+            log_msg "stopping ${script}.sh (target=$target): no internet connection"
             kill -TERM -- "$target" 2>/dev/null || continue
             for i in {1..8}; do
                 kill -0 "$pid" 2>/dev/null || break
                 sleep 0.25
             done
             if kill -0 "$pid" 2>/dev/null; then
+                log_msg "escalating to SIGKILL for $pid (${script}.sh target=$target)"
                 kill -KILL -- "$target" 2>/dev/null || true
             fi
 
@@ -322,42 +345,49 @@ kill_internet_scripts() {
     done
 }
 
+# --- Initial cleanup ---
+sweep_stale_records || true
+
 # --- Main loop ---
 while true; do
-    # 1. Start with base scripts
+    sweep_stale_records || true
+
+    # 1. Build active script list based on connectivity
     ACTIVE_SCRIPTS=("${SCRIPTS[@]}")
 
-    # 2. Connectivity logic
     if check_internet; then
         ACTIVE_SCRIPTS+=("${INTERNET_REQUIRED[@]}")
     else
         kill_internet_scripts
     fi
 
-    # 4. Process Management Loop
+    # 2. Process Management Loop
     for SCRIPT_BASENAME in "${ACTIVE_SCRIPTS[@]}"; do
-        # Clean up empty indices (from the removal logic above)
-        [[ -z "$SCRIPT_BASENAME" ]] && continue
-        
+        [[ -n "$SCRIPT_BASENAME" ]] || continue
+
         SCRIPT_NAME="${SCRIPT_BASENAME}.sh"
         SCRIPT_PATH="$HOME/Documents/bin/$SCRIPT_NAME"
 
-        # Check for existence
+        # Check for existence and executability
         if [ ! -x "$SCRIPT_PATH" ]; then
-            notify-send --app-name "CheckServices" "$SCRIPT_NAME not found or not executable!" {LOCK_FD}>&- & 
+            log_msg "$SCRIPT_NAME missing or not executable at $SCRIPT_PATH"
+            notify-send --app-name "CheckServices" "$SCRIPT_NAME not found or not executable!" \
+                {LOCK_FD}>&- &
             continue
         fi
 
-        # Process control – match by full script path (robust)
-        #PROCS=($(pgrep -f "bash $SCRIPT_PATH"))
-        mapfile -t PROCS < <(pgrep -f -x "bash $SCRIPT_PATH" 2>/dev/null)
-        #PROCS=($(pgrep -f "$SCRIPT_BASENAME"))
-                NUM_RUNNING=${#PROCS[@]}
+        # Process control – match by script path and exclude self / child subshells
+        mapfile -t PROCS < <(find_script_pids "$SCRIPT_PATH")
+        NUM_RUNNING=${#PROCS[@]}
 
         if [ "$NUM_RUNNING" -gt "$MIN_INSTANCES" ]; then
-            # Keep newest instance, kill oldest to ensure freshness.
-            PIDS_TO_KILL=$(ps -o pid= --sort=start_time -p "${PROCS[@]}" | head -n "-$MIN_INSTANCES")
-            for pid in $PIDS_TO_KILL; do
+            # Keep newest instance(s), kill oldest to ensure freshness.
+            kill_count=$((NUM_RUNNING - MIN_INSTANCES))
+            PIDS_TO_KILL=$(ps -o pid= --sort=start_time -p "${PROCS[@]}" | head -n "$kill_count")
+            mapfile -t kill_pids <<< "$PIDS_TO_KILL"
+
+            for pid in "${kill_pids[@]}"; do
+                [[ -n "$pid" ]] || continue
                 target="$pid"
                 if rec=$(validate_record "$SCRIPT_BASENAME"); then
                     read -r rec_pid rec_pgid <<< "$rec"
@@ -370,25 +400,29 @@ while true; do
                     continue
                 fi
 
+                log_msg "killing extra $SCRIPT_NAME: PID $pid (target=$target)"
                 kill -TERM -- "$target" 2>/dev/null || continue
                 notify-send -t 5000 --app-name "💀 CheckServices" \
-                    "Extra $SCRIPT_NAME killed: PID $pid" {LOCK_FD}>&- &
+                    "Extra $SCRIPT_NAME killed: PID $pid" \
+                    {LOCK_FD}>&- &
             done
         elif [ "$NUM_RUNNING" -lt "$MIN_INSTANCES" ]; then
             # Respawn under spawn_bg: child becomes a process-group leader
             # (pgid == pid) and inherits no fds above 2. pgid == pid is what
             # validate_record enforces, so both args below are $SPAWN_PID.
-            spawn_bg bash "$SCRIPT_PATH"
-            if [[ -n ${SPAWN_PID:-} ]] && kill -0 "$SPAWN_PID" 2>/dev/null; then
+            spawn_bg bash "$SCRIPT_PATH" >/dev/null 2>&1
+            if [[ -n ${SPAWN_PID:-} && ${SPAWN_PID} =~ ^[0-9]+$ ]] && kill -0 "$SPAWN_PID" 2>/dev/null; then
                 write_record "$SCRIPT_BASENAME" "$SPAWN_PID" "$SPAWN_PID" \
                     || log_msg "record write failed for $SCRIPT_BASENAME (pid $SPAWN_PID)"
+                log_msg "started $SCRIPT_NAME with PID $SPAWN_PID"
+                notify-send -t 5000 --app-name "✅ CheckServices" "$SCRIPT_NAME started." \
+                    {LOCK_FD}>&- &
             else
                 log_msg "spawn_bg did not start $SCRIPT_NAME"
             fi
-            notify-send -t 5000 --app-name "✅ CheckServices" "$SCRIPT_NAME started." {LOCK_FD}>&- &
-            sleep 2 {LOCK_FD}>&-
+            lock_sleep 2
         fi
     done
 
-    sleep "$COOLDOWN" {LOCK_FD}>&-
+    lock_sleep "$COOLDOWN"
 done
