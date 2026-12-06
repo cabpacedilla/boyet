@@ -8,6 +8,8 @@
 #   - Rate-limited error logging; suppressed count flushed once on exit.
 #   - Exit on missing sysfs files; systemd supervises recovery.
 #   - Device discovery occurs once per process start.
+#   - Current brightness read directly from sysfs (no fork);
+#     `sleep` kept as the poll delay for simplicity.
 
 set -uo pipefail
 
@@ -39,10 +41,6 @@ flush_suppress() {
     fi
 }
 
-# EXIT runs on every exit path, including after the INT and TERM
-# handlers below call exit. That gives exactly one flush, once.
-# INT and TERM only translate the signal into the conventional exit
-# status so the EXIT trap and systemd see the right code.
 trap 'flush_suppress' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -152,8 +150,9 @@ check_and_correct() {
         exit 1
     fi
 
-    if ! cur=$(brightnessctl -d "$DEVICE" get 2>/dev/null); then
-        log_err "brightnessctl get failed for $DEVICE."
+    # Read current brightness directly from sysfs (Bash builtin, no fork).
+    if ! cur=$(<"$BRIGHTNESS_FILE"); then
+        log_err "Cannot read brightness for $DEVICE."
         return 1
     fi
 

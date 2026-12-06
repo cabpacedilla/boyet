@@ -4,27 +4,161 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:
 # kills extras, and notifies if missing.
 
 set -o pipefail
+set -u
 
 # --- Secure lock ---
-if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "$XDG_RUNTIME_DIR" ]]; then
-    echo "ERROR: XDG_RUNTIME_DIR unavailable" >&2
-    exit 1
-fi
-LOCK_FILE="$XDG_RUNTIME_DIR/checkservices.lock"
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    exit 1
-fi
-printf '%s\n' "$$" >&9
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "checkservices"
 
-cleanup() {
-    flock -u 9 2>/dev/null || true
-    exec 9>&- 2>/dev/null || true
+# --- Runtime state for process-ownership records ---
+# Records live in a private per-user directory. lock_dir() (from lock.sh)
+# applies the same ownership/permission checks used for lock files.
+_state_base=$(lock_dir) || { echo "checkservices: no safe state directory" >&2; exit 2; }
+STATE_DIR="$_state_base/checkservices-records"
+# Directory creation is deferred to write_record so startup is side-effect-free.
+
+LOG_FILE="$HOME/scriptlogs/checkservices.log"
+
+log_msg() {
+    mkdir -p -- "$(dirname "$LOG_FILE")" 2>/dev/null || true
+    printf '%s %s\n' "$(date -Is)" "$*" >> "$LOG_FILE" 2>/dev/null || true
 }
-trap cleanup EXIT
+
+# proc_starttime PID -> field 22 of /proc/PID/stat (clock ticks since boot).
+# /proc/PID/stat field 2 (comm) is parenthesised and may contain spaces or
+# ')', so strip through the LAST ')' before parsing. Field 22 overall is
+# field 20 after that strip (state=1, ppid=2, ..., starttime=20).
+proc_starttime() {
+    local pid=$1 stat rest
+    local -a fields
+    [[ $pid =~ ^[0-9]+$ ]]       || return 1
+    [[ -r /proc/$pid/stat ]]     || return 1
+    IFS= read -r stat < /proc/$pid/stat || return 1
+    rest=${stat##*)}
+    read -r -a fields <<< "$rest"
+    (( ${#fields[@]} >= 20 ))          || return 1
+    [[ ${fields[19]} =~ ^[0-9]+$ ]]    || return 1
+    printf '%s\n' "${fields[19]}"
+}
+
+# proc_comm PID -> /proc/PID/comm, truncated to the kernel's 15-char limit.
+# For a bash script started as `bash /path/script.sh`, this is "bash",
+# not the script name. comm is a weak sanity check, not an identity field.
+proc_comm() {
+    local pid=$1 comm
+    [[ $pid =~ ^[0-9]+$ ]]           || return 1
+    IFS= read -r comm < "/proc/$pid/comm" || return 1
+    printf '%s\n' "${comm:0:15}"
+}
+
+# current_boot_id -> /proc/sys/kernel/random/boot_id (stable per boot).
+current_boot_id() {
+    local b
+    IFS= read -r b < /proc/sys/kernel/random/boot_id || return 1
+    printf '%s\n' "$b"
+}
+
+# write_record NAME PID PGID
+# Atomically publish a six-field ownership record. tmp-then-rename so a
+# concurrent reader never sees a partial file. mkdir here (not at startup)
+# keeps this edit behaviour-neutral until the first spawn actually happens.
+write_record() {
+    local name=$1 pid=$2 pgid=$3
+    local tmp starttime comm bid
+    tmp="$STATE_DIR/${name}.record.tmp.$$"
+
+    starttime=$(proc_starttime "$pid") || { log_msg "write_record: no starttime for pid $pid"; return 1; }
+    comm=$(proc_comm "$pid")           || { log_msg "write_record: no comm for pid $pid";      return 1; }
+    bid=$(current_boot_id)             || { log_msg "write_record: no boot_id";               return 1; }
+
+    mkdir -p -- "$STATE_DIR" 2>/dev/null \
+        && chmod 700 -- "$STATE_DIR" 2>/dev/null \
+        || { log_msg "write_record: cannot create/enforce mode on $STATE_DIR"; return 1; }
+
+    {
+        printf 'script=%s\npid=%s\npgid=%s\nstarttime=%s\nboot_id=%s\ncomm=%s\n' \
+            "$name" "$pid" "$pgid" "$starttime" "$bid" "$comm"
+    } > "$tmp" \
+        || { rm -f -- "$tmp"; log_msg "write_record: cannot write $tmp"; return 1; }
+
+    chmod 600 -- "$tmp" \
+        || { rm -f -- "$tmp"; log_msg "write_record: cannot chmod $tmp"; return 1; }
+
+    mv -f -- "$tmp" "$STATE_DIR/${name}.record" \
+        || { rm -f -- "$tmp"; log_msg "write_record: cannot rename $tmp"; return 1; }
+}
+
+# validate_record NAME
+# Print "pid pgid" if the record still describes a live, owned group leader;
+# return 1 if any identity component disagrees, or the leader is gone.
+#
+# Known limitation: a zombie leader has a readable /proc/PID/stat, so this
+# accepts zombies. Tree-killing a zombie group is a no-op, so accepting is
+# correct for the kill path — but callers must not assume success implies
+# the workload is running.
+validate_record() {
+    local name=$1 file pid pgid starttime bid comm k v cur_pgid
+    file="$STATE_DIR/${name}.record"
+    [[ -r $file ]] || return 1
+    while IFS='=' read -r k v; do
+        case $k in
+            pid)       pid=$v ;;
+            pgid)      pgid=$v ;;
+            starttime) starttime=$v ;;
+            boot_id)   bid=$v ;;
+            comm)      comm=$v ;;
+        esac
+    done < "$file"
+    [[ -n $pid && -n $pgid && -n $starttime && -n $bid && -n $comm ]] || return 1
+    [[ $pgid == "$pid" ]]                                     || return 1
+    [[ "$(current_boot_id)" == "$bid" ]]                      || return 1
+    [[ -d /proc/$pid ]]                                       || return 1
+    [[ "$(proc_starttime "$pid")" == "$starttime" ]]          || return 1
+    [[ "$(proc_comm "$pid")" == "$comm" ]]                    || return 1
+    cur_pgid=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+    [[ $cur_pgid == "$pgid" ]]                                || return 1
+    printf '%s %s\n' "$pid" "$pgid"
+}
+
+# Delete records whose pid is gone or whose boot_id differs from this boot.
+sweep_stale_records() {
+    local rec pid bid cur_bid
+    cur_bid=$(current_boot_id) || return 1
+    for rec in "$STATE_DIR"/*.record; do
+        [[ -f $rec ]] || continue
+        pid=$(awk -F= '/^pid=/     {print $2; exit}' "$rec")
+        bid=$(awk -F= '/^boot_id=/ {print $2; exit}' "$rec")
+        if [[ -z $pid ]] || [[ ! -d /proc/$pid ]] || [[ $bid != "$cur_bid" ]]; then
+            rm -f -- "$rec"
+            log_msg "swept stale record: $(basename "$rec" .record)"
+        fi
+    done
+}
+
+# is_ancestor_of_self PID — true if PID is an ancestor of this process.
+is_ancestor_of_self() {
+    local check=$1 pid=$$
+    while [[ -n $pid && $pid -gt 1 ]]; do
+        [[ $pid == "$check" ]] && return 0
+        pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    done
+    return 1
+}
+
+# is_ancestor_in_group PGID — true if any ancestor of this process is in PGID.
+# Prevents group-killing a supervisor whose group contains this process.
+is_ancestor_in_group() {
+    local group=$1 pid=$$ g
+    while [[ -n $pid && $pid -gt 1 ]]; do
+        g=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+        [[ $g == "$group" ]] && return 0
+        pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
+    done
+    return 1
+}
 
 # Base scripts that do NOT require internet (always run)
-SCRIPTS=(
+readonly -a SCRIPTS=(
     "autosync"
     "autobrightness"
     "backlisten"
@@ -40,6 +174,12 @@ SCRIPTS=(
     "power_usage"
     "run-screensaver"
     "security_check"
+)
+
+# Scripts that require an internet connection
+readonly -a INTERNET_REQUIRED=(
+    "weather_alarm"
+    "job_rotate"
 )
 
 COOLDOWN=30   # seconds between checks
@@ -72,11 +212,11 @@ check_internet() {
     fi
     
     # --- Fast DNS check first (cheap, catches most failures) ---
-    if ! timeout "$INTERNET_DNS_TIMEOUT" getent hosts one.one.one.one >/dev/null 2>&1; then
+    if ! timeout "$INTERNET_DNS_TIMEOUT" getent hosts one.one.one.one {LOCK_FD}>&- >/dev/null 2>&1; then
         # DNS failed — but try a hardcoded IP to distinguish DNS vs. no route
         if ! timeout "$INTERNET_DNS_TIMEOUT" curl -fsI \
                 --connect-timeout 2 --max-time 3 \
-                "https://1.1.1.1" >/dev/null 2>&1; then
+                "https://1.1.1.1" {LOCK_FD}>&- >/dev/null 2>&1; then
             _internet_last_check=$now
             _internet_last_result=1
             return 1
@@ -92,11 +232,12 @@ check_internet() {
     
     local pids=()
     local tmpdir
-    tmpdir=$(mktemp -d)
+    tmpdir=$(mktemp -d) || { _internet_last_check=$now; _internet_last_result=1; return 1; }
     
     local i=0
     for endpoint in "${endpoints[@]}"; do
         (
+			exec {LOCK_FD}>&-
             if curl -fsI \
                 --connect-timeout 2 \
                 --max-time "$INTERNET_CHECK_TIMEOUT" \
@@ -119,54 +260,78 @@ check_internet() {
                 break 2
             fi
         done
-        sleep 0.5
+        sleep 0.5 {LOCK_FD}>&-
     done
     
-    # Clean up
-    kill "${pids[@]}" 2>/dev/null
-    wait "${pids[@]}" 2>/dev/null
-    rm -rf "$tmpdir"
-    
+    # Clean up — guard empties and the tmpdir.
+    if (( ${#pids[@]} )); then
+        kill "${pids[@]}" 2>/dev/null || true
+        wait "${pids[@]}" 2>/dev/null || true
+    fi
+    [[ -n $tmpdir && -d $tmpdir ]] && rm -rf -- "$tmpdir"
+
     _internet_last_check=$now
     _internet_last_result=$success
     return $success
+}
+
+# Mutates the caller's ACTIVE_SCRIPTS: removes each offline-only script by
+# exact match and requests termination of any running instance.
+# Sends SIGTERM, escalating to SIGKILL only if the target survives the grace window.
+kill_internet_scripts() {
+    local script script_path pid s i rec rec_pid rec_pgid target
+    local -a pids next
+
+    for script in "${INTERNET_REQUIRED[@]}"; do
+        next=()
+        for s in "${ACTIVE_SCRIPTS[@]}"; do
+            [[ $s == "$script" ]] || next+=("$s")
+        done
+        ACTIVE_SCRIPTS=("${next[@]}")
+
+        script_path="$HOME/Documents/bin/${script}.sh"
+        mapfile -t pids < <(pgrep -f -x "bash $script_path" 2>/dev/null)
+        (( ${#pids[@]} )) || continue
+
+        for pid in "${pids[@]}"; do
+            target="$pid"
+            if rec=$(validate_record "$script"); then
+                read -r rec_pid rec_pgid <<< "$rec"
+                [[ $rec_pid == "$pid" ]] && target="-$rec_pgid"
+            fi
+
+            if is_ancestor_of_self "$pid" \
+               || { [[ $target == -* ]] && is_ancestor_in_group "${target#-}"; }; then
+                log_msg "refusing to signal $pid ($script target=$target): ancestor"
+                continue
+            fi
+
+            kill -TERM -- "$target" 2>/dev/null || continue
+            for i in {1..8}; do
+                kill -0 "$pid" 2>/dev/null || break
+                sleep 0.25
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL -- "$target" 2>/dev/null || true
+            fi
+
+            notify-send -t 5000 -u critical --app-name "💀 CheckServices" \
+                "${script}.sh termination requested: No internet connection." \
+                {LOCK_FD}>&- &
+        done
+    done
 }
 
 # --- Main loop ---
 while true; do
     # 1. Start with base scripts
     ACTIVE_SCRIPTS=("${SCRIPTS[@]}")
-    
-    # 2. Define scripts that REQUIRE an internet connection
-    INTERNET_REQUIRED=(
-        "weather_alarm"
-        "job_rotate"
-    )
 
-    # 3. Connectivity Logic
+    # 2. Connectivity logic
     if check_internet; then
-        # Online: Add internet-dependent scripts to the active list
-        for script in "${INTERNET_REQUIRED[@]}"; do
-            ACTIVE_SCRIPTS+=("$script")
-        done
+        ACTIVE_SCRIPTS+=("${INTERNET_REQUIRED[@]}")
     else
-        # Offline: Filter out internet scripts and kill running instances
-        for script in "${INTERNET_REQUIRED[@]}"; do
-            # Remove from the array using pattern substitution
-            ACTIVE_SCRIPTS=("${ACTIVE_SCRIPTS[@]/$script/}")
-            
-            # Identify and kill offline processes
-            SCRIPT_FNAME="${script}.sh"
-            
-            PROCS=($(pgrep -f "bash $SCRIPT_PATH"))
-            #PROCS=($(pgrep -f "$SCRIPT_BASENAME"))
-            if [[ -n "$PIDS" ]]; then
-                for pid in $PIDS; do
-                    kill "$pid"
-                    notify-send -t 5000 -u critical --app-name "💀 CheckServices" "$SCRIPT_FNAME killed: No internet connection." &
-                done
-            fi
-        done
+        kill_internet_scripts
     fi
 
     # 4. Process Management Loop
@@ -179,29 +344,51 @@ while true; do
 
         # Check for existence
         if [ ! -x "$SCRIPT_PATH" ]; then
-            notify-send --app-name "CheckServices" "$SCRIPT_NAME not found or not executable!" &
+            notify-send --app-name "CheckServices" "$SCRIPT_NAME not found or not executable!" {LOCK_FD}>&- & 
             continue
         fi
 
         # Process control – match by full script path (robust)
-        PROCS=($(pgrep -f "bash $SCRIPT_PATH"))
+        #PROCS=($(pgrep -f "bash $SCRIPT_PATH"))
+        mapfile -t PROCS < <(pgrep -f -x "bash $SCRIPT_PATH" 2>/dev/null)
         #PROCS=($(pgrep -f "$SCRIPT_BASENAME"))
-        NUM_RUNNING=${#PROCS[@]}
+                NUM_RUNNING=${#PROCS[@]}
 
         if [ "$NUM_RUNNING" -gt "$MIN_INSTANCES" ]; then
-            # Keep newest instance, kill oldest to ensure freshness
-            PIDS_TO_KILL=$(ps -o pid= --sort=start_time -p "${PROCS[@]}" | head -n -$MIN_INSTANCES)
+            # Keep newest instance, kill oldest to ensure freshness.
+            PIDS_TO_KILL=$(ps -o pid= --sort=start_time -p "${PROCS[@]}" | head -n "-$MIN_INSTANCES")
             for pid in $PIDS_TO_KILL; do
-                kill "$pid"
-                notify-send -t 5000 --app-name "💀 CheckServices" "Extra $SCRIPT_NAME killed: PID $pid" &
+                target="$pid"
+                if rec=$(validate_record "$SCRIPT_BASENAME"); then
+                    read -r rec_pid rec_pgid <<< "$rec"
+                    [[ $rec_pid == "$pid" ]] && target="-$rec_pgid"
+                fi
+
+                if is_ancestor_of_self "$pid" \
+                   || { [[ $target == -* ]] && is_ancestor_in_group "${target#-}"; }; then
+                    log_msg "refusing to kill $pid ($SCRIPT_NAME target=$target): ancestor"
+                    continue
+                fi
+
+                kill -TERM -- "$target" 2>/dev/null || continue
+                notify-send -t 5000 --app-name "💀 CheckServices" \
+                    "Extra $SCRIPT_NAME killed: PID $pid" {LOCK_FD}>&- &
             done
         elif [ "$NUM_RUNNING" -lt "$MIN_INSTANCES" ]; then
-            # Respawn missing services
-            bash "$SCRIPT_PATH" &
-            notify-send -t 5000 --app-name "✅ CheckServices" "$SCRIPT_NAME started."
-            sleep 2
+            # Respawn under spawn_bg: child becomes a process-group leader
+            # (pgid == pid) and inherits no fds above 2. pgid == pid is what
+            # validate_record enforces, so both args below are $SPAWN_PID.
+            spawn_bg bash "$SCRIPT_PATH"
+            if [[ -n ${SPAWN_PID:-} ]] && kill -0 "$SPAWN_PID" 2>/dev/null; then
+                write_record "$SCRIPT_BASENAME" "$SPAWN_PID" "$SPAWN_PID" \
+                    || log_msg "record write failed for $SCRIPT_BASENAME (pid $SPAWN_PID)"
+            else
+                log_msg "spawn_bg did not start $SCRIPT_NAME"
+            fi
+            notify-send -t 5000 --app-name "✅ CheckServices" "$SCRIPT_NAME started." {LOCK_FD}>&- &
+            sleep 2 {LOCK_FD}>&-
         fi
     done
 
-    sleep "$COOLDOWN"
+    sleep "$COOLDOWN" {LOCK_FD}>&-
 done

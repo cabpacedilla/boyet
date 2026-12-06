@@ -3,26 +3,11 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:
 # Btrfs Balance Script – Twice-a-year, SSD/NVMe friendly (2026 edition)
 # Gentle data-only balance, metadata avoided unless really needed
 
-# --- Locking & Cleanup ---
-LOCK_FILE="/tmp/btrfs_balance_quarterly_$(whoami).lock"
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
-    exit 1
-fi
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "btrfs_balance"
 
-echo $$ > "$LOCK_FILE"
-
-cleanup() {
-    if [[ -f "$LOCK_FILE" ]] && [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]]; then
-        rm -f "$LOCK_FILE"
-    fi
-    flock -u 9 2>/dev/null || true
-    exec 9>&- 2>/dev/null || true
-}
-
-trap 'cleanup; exit 130' INT
-trap 'cleanup; exit 143' TERM
-trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 set -o pipefail
 set -u
@@ -77,13 +62,15 @@ while true; do
     # Validations
     if ! mountpoint -q "$MOUNTPOINT"; then
         log "⚠️ $MOUNTPOINT not available, retrying in 1 week"
-        sleep 604800 && continue
+        sleep 604800 {LOCK_FD}>&- &
+        wait $! 2>/dev/null || continue
     fi
 
     # Filesystem type check - retry if not Btrfs (handles external drives)
     if ! findmnt -no FSTYPE "$MOUNTPOINT" 2>/dev/null | grep -q "^btrfs$"; then
         log "⚠️ $MOUNTPOINT is not Btrfs or not mounted, retrying in 1 week"
-        sleep 604800 && continue
+        sleep 604800 {LOCK_FD}>&- &
+        wait $! 2>/dev/null || continue
     fi
 
     # Timing Check
@@ -111,21 +98,24 @@ while true; do
             if [[ "$AVAILABLE_GB" -lt "$MIN_FREE_GB" ]]; then
                 log "⚠️ Low space (${AVAILABLE_GB}GB < ${MIN_FREE_GB}GB)"
                 notify -u critical "Balance Skipped" "Low space: ${AVAILABLE_GB}GB available."
-                sleep 604800 && continue
+                sleep 604800 {LOCK_FD}>&- &
+				wait $! 2>/dev/null || continue
             fi
 
             # Check for active balance
             if sudo btrfs balance status "$MOUNTPOINT" 2>&1 | grep -q "is running"; then
                 log "Balance already in progress – skipping"
-                sleep 604800 && continue
+                sleep 604800 {LOCK_FD}>&- &
+				wait $! 2>/dev/null || continue
             fi
 
             notify "Starting gentle balance (dusage=${DATA_USAGE_THRESHOLD})..."
 
             # Execute
+            # shellcheck disable=SC2024  # $LOGFILE is in $HOME, user-writable
             if sudo ionice -c3 nice -n 19 \
                 btrfs balance start -dusage="${DATA_USAGE_THRESHOLD}" "$MOUNTPOINT" \
-                >> "$LOGFILE" 2>&1; then
+                >> "$LOGFILE" 2>&1 {LOCK_FD}>&-; then
 
                 log "✅ Balance completed successfully"
                 notify "✅ Gentle balance finished"
@@ -140,5 +130,6 @@ while true; do
         fi
     fi
 
-    sleep "$SLEEP_DURATION"
+    sleep "$SLEEP_DURATION" {LOCK_FD}>&- &
+    wait $! 2>/dev/null
 done

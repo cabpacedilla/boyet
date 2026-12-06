@@ -3,26 +3,8 @@ export PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:
 # This script alerts when battery level is low or high and adjusts brightness for battery optimization.
 # Written by Claive Alvin P. Acedilla. Modified for dynamic brightnessctl use.
 
-LOCK_FILE="/tmp/batteryAlertBashScript_$(whoami).lock"
-exec 9>"${LOCK_FILE}"
-if ! flock -n 9; then
-    exit 1
-fi
-
-# Store our PID
-echo $$ > "$LOCK_FILE"
-
-# Enhanced cleanup that only removes our PID file
-cleanup() {
-    # Only remove if it's our PID (prevents removing another process's lock)
-    if [[ -f "$LOCK_FILE" ]] && [[ "$(cat "$LOCK_FILE" 2>/dev/null)" == "$$" ]]; then
-        rm -f "$LOCK_FILE"
-    fi
-    flock -u 9
-    exec 9>&-
-}
-
-trap cleanup EXIT
+source "$HOME/.local/lib/linux-automation/lock.sh"
+require_lock "batteryAlert"
 
 notify()
 {
@@ -91,5 +73,5 @@ while true; do
         ensure_optimal_brightness
     fi
 
-    sleep 5
+    sleep 5 {LOCK_FD}>&-
 done
