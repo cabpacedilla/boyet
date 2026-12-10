@@ -19,7 +19,7 @@ SCRIPTS=(
     "power_usage"
     "run-screensaver"
     "security_check"
-    "random-wallpaper"
+    "random-wallpaper4"
     "lid-wake-wallpaper.sh"
 
     # Additional scripts from the screenshot

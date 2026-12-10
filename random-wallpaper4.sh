@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================
-# Random Wallpaper Script v4.5
+# Random Wallpaper Script v4.5.1
 # ============================================================
 # Publication state machine:
 #
@@ -21,6 +21,14 @@
 #     "assume success."
 #   - No re-encoding is preserved on the source-PNG + overlay-off
 #     path; all other paths re-encode to PNG (documented, by design).
+#
+# Changelog v4.5.1:
+#   - Fixed Variety respawn race condition by ignoring zombie processes
+#     in variety_pids() and increasing post-SIGKILL wait time to 1s.
+#   - Removed automatic Variety restarts from failed DA/Pixabay fetches
+#     to prevent fallback looping. Main loop now controls Variety lifecycle.
+#   - Fixed duplicate entries in recent history window.
+#   - Fixed duplicate entries in long-term history file.
 # ============================================================
 
 # ============================================================
@@ -225,9 +233,6 @@ _write_publish_journal() {
     return 0
 }
 
-# Retries once on failure. Journal write failures to the cache directory
-# (same filesystem as everything else in the publication) are rare; if
-# they still fail after retry, callers treat this as unrecoverable state.
 _update_publish_journal_state() {
     local new_state="$1"
     local attempt tmp
@@ -250,7 +255,6 @@ _update_publish_journal_state() {
     return 1
 }
 
-# Returns 0 only if the journal no longer exists afterwards.
 _clear_publish_journal() {
     rm -f "$PUBLISH_JOURNAL" 2>/dev/null || true
     _fsync_cache_dir
@@ -317,9 +321,6 @@ _run_identify() {
 # ============================================================
 # RECOVERY
 # ============================================================
-# Journal-clear failure is ALWAYS fatal in a success path. This prevents
-# startup from proceeding to a state where the next publication could
-# overwrite a stale journal via _write_publish_journal.
 _recover_pending_journal() {
     [ -f "$PUBLISH_JOURNAL" ] || return 0
 
@@ -341,7 +342,6 @@ _recover_pending_journal() {
 
     case "$PENDING_STATE" in
         applied|committed)
-            # Plasma succeeded before the crash. Trust the journal: commit.
             if [ -n "$PENDING_PREV_FILE" ] && [ -f "$PENDING_PREV_FILE" ]; then
                 rm -f -- "$PENDING_PREV_FILE" 2>/dev/null || true
             fi
@@ -353,7 +353,6 @@ _recover_pending_journal() {
             return 0
             ;;
         rollback_pending)
-            # Cache was restored; plasma reapply may not have confirmed.
             if [ "$PENDING_PREV_EXISTED" = true ]; then
                 if [ -n "$PENDING_PREV_FILE" ] && [ -f "$PENDING_PREV_FILE" ]; then
                     if ! cp -f -- "$PENDING_PREV_FILE" "$WALLPAPER_CURRENT" 2>/dev/null; then
@@ -362,9 +361,6 @@ _recover_pending_journal() {
                     fi
                     echo "$(date) - [Recovery] rollback_pending: restored backup" >> "$LOGFILE"
                 else
-                    # Backup missing but the journal says it should exist.
-                    # A valid current.png does NOT prove it is the pre-crash
-                    # image — it could be the aborted new publication.
                     echo "$(date) - [Recovery] rollback_pending: backup missing; FAIL CLOSED (manual intervention)" >> "$LOGFILE"
                     return 1
                 fi
@@ -414,15 +410,10 @@ _recover_pending_journal() {
                     fi
                     return 0
                 fi
-                # Plasma reapply failed — demote to rollback_pending so the
-                # next startup (or the user) can retry cleanly.
                 echo "$(date) - [Recovery] pending: plasma failed; marking rollback_pending" >> "$LOGFILE"
                 _update_publish_journal_state "rollback_pending" || true
                 return 1
             fi
-            # prev_existed=false → first publication interrupted.
-            # No image to restore; original KDE wallpaper state was never
-            # captured (documented limitation).
             rm -f "$WALLPAPER_CURRENT" 2>/dev/null || true
             echo "$(date) - [Recovery] removed uncommitted first publication" >> "$LOGFILE"
             if ! _clear_publish_journal; then
@@ -437,9 +428,6 @@ _recover_pending_journal() {
 # ============================================================
 # ROLLBACK (single source of truth)
 # ============================================================
-# Uses `cp` (not `mv`) so the backup survives until plasma confirms the
-# reapply. Any failure leaves the journal at rollback_pending and keeps
-# the backup intact for the next attempt.
 _rollback_publication() {
     echo "$(date) - [Rollback] start" >> "$LOGFILE"
 
@@ -499,9 +487,6 @@ _rollback_publication() {
 cleanup_on_exit() {
     local ec=$?
 
-    # Decide whether rollback is needed based on BOTH the in-memory flag
-    # AND the journal's persisted state. If the journal says applied or
-    # committed, plasma already succeeded — do not roll back.
     local _need_rollback=false
     if [ "$_PUBLISH_PENDING" = true ]; then
         _need_rollback=true
@@ -528,7 +513,6 @@ cleanup_on_exit() {
     [ -n "$_HISTORY_TMP" ] && rm -f "$_HISTORY_TMP" 2>/dev/null || true
     [ -n "$_STAGED_FILE" ] && rm -f "$_STAGED_FILE" 2>/dev/null || true
 
-    # Journal tmp files from failed writes
     rm -f "$PUBLISH_JOURNAL".tmp.* 2>/dev/null || true
 
     if [ "$_PRESERVE_JOURNAL" != true ]; then
@@ -747,8 +731,6 @@ if ! _recover_pending_journal; then
     exit 1
 fi
 
-# Only safe to sweep after recovery succeeded (backups referenced by a
-# surviving journal must not be touched).
 rm -f "$PUBLISH_JOURNAL".tmp.* 2>/dev/null || true
 find "$WALLPAPER_CACHE_DIR" -maxdepth 1 -name '.staged.*.png' -mmin +60 -delete 2>/dev/null || true
 find /tmp -maxdepth 1 -type d -name 'random_wallpaper.*' -mmin +1440 -user "$(id -un)" \
@@ -766,7 +748,7 @@ for _f in "$HISTORY_FILE" "$RECENT_HISTORY_FILE"; do
 done
 unset _f
 
-echo "$(date) - Random Wallpaper Script Started (v4.5)" >> "$LOGFILE"
+echo "$(date) - Random Wallpaper Script Started (v4.5.1)" >> "$LOGFILE"
 echo "$(date) - Weights: DA=$DEVIANTART_WEIGHT Variety=$VARIETY_WEIGHT Pixabay=$PIXABAY_WEIGHT (pause-when-disabled=$VARIETY_PAUSE_WHEN_DISABLED)" >> "$LOGFILE"
 echo "$(date) - Persistent wallpaper: $WALLPAPER_CURRENT" >> "$LOGFILE"
 
@@ -1222,17 +1204,16 @@ check_internet() {
 # ============================================================
 # VARIETY
 # ============================================================
-# NOTE ON OWNERSHIP: this function matches any Variety process the user
-# owns, not just ones this script launched. It is intentionally
-# aggressive so that a manually started Variety cannot race remote
-# fetches. If you do not want the script to touch a Variety you started
-# yourself, set VARIETY_PAUSE_WHEN_DISABLED=true and VARIETY_WEIGHT=0,
-# or simply do not run Variety alongside this script.
 variety_pids() {
-    local pid comm exe cmdline pid_dir
+    local pid comm exe cmdline pid_dir state
     for pid_dir in /proc/[0-9]*; do
         pid="${pid_dir#/proc/}"
         [ "$pid" = "$$" ] && continue
+        
+        # Ignore zombie processes (state Z)
+        state=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null) || continue
+        [ "$state" = "Z" ] && continue
+
         comm=$(cat "/proc/$pid/comm" 2>/dev/null) || continue
         case "$comm" in
             variety) printf '%s\n' "$pid" ;;
@@ -1262,7 +1243,7 @@ stop_variety() {
     if [ -n "$pids" ]; then
         echo "$(date) - Variety did not stop after 3s; SIGKILL" >> "$LOGFILE"
         while IFS= read -r pid; do [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null; done <<< "$pids"
-        sleep 0.3 {LOCK_FD}>&-
+        sleep 1 {LOCK_FD}>&-  # Increased from 0.3s to 1s to avoid zombie race
     fi
     if [ -z "$(variety_pids)" ]; then
         echo "$(date) - Stopped Variety" >> "$LOGFILE"; return 0
@@ -1286,15 +1267,6 @@ start_variety() {
     if [ -n "$(variety_pids)" ]; then _VARIETY_PAUSED_BY_SCRIPT=false; return 1; fi
     if _restore_variety_verified; then echo "$(date) - Started Variety" >> "$LOGFILE"; return 0; fi
     echo "$(date) - Variety launch failed" >> "$LOGFILE"; return 1
-}
-
-_ensure_variety_running() {
-    local tag="$1"
-    start_variety >/dev/null 2>&1 || true
-    if [ -n "$(variety_pids)" ]; then
-        echo "$(date) - [$tag] Variety running" >> "$LOGFILE"; return 0
-    fi
-    echo "$(date) - [$tag] WARNING: Variety not running" >> "$LOGFILE"; return 1
 }
 
 use_variety() {
@@ -1487,7 +1459,14 @@ _rebuild_maps_from_ordered() {
 
 _append_to_recent_window() {
     local entry="$1"; [ -z "$entry" ] && return 1
-    RECENT_ORDERED+=("$entry")
+    
+    # Deduplicate: remove existing entry if present
+    local -a filtered=() e
+    for e in "${RECENT_ORDERED[@]}"; do
+        [ "$e" != "$entry" ] && filtered+=("$e")
+    done
+    
+    RECENT_ORDERED=("${filtered[@]}" "$entry")
     local n=${#RECENT_ORDERED[@]}
     [ "$n" -gt "$RECENT_HISTORY_SIZE" ] && RECENT_ORDERED=("${RECENT_ORDERED[@]:$((n - RECENT_HISTORY_SIZE))}")
     _rebuild_maps_from_ordered
@@ -1580,6 +1559,10 @@ add_to_history() {
     local url="$1"
     [ -z "$url" ] && return 1
     [ "${#url}" -gt "$HISTORY_MAX_LINE_BYTES" ] || [[ "$url" == *$'\n'* ]] && return 1
+    
+    # Deduplicate: skip if already in cache
+    [[ -v HISTORY_CACHE["$url"] ]] && return 0
+    
     printf '%s\n' "$url" >> "$HISTORY_FILE" || return 1
     HISTORY_CACHE["$url"]=1
     local line_count
@@ -1631,7 +1614,6 @@ _publish_wallpaper() {
     _PREV_FILE=""
     _PUBLISH_PENDING=false
 
-    # ---- 1. Frame-0 extraction to PNG ----
     local src_mime
     src_mime=$(file --mime-type -b "$src" 2>/dev/null || echo "")
     if [ "$src_mime" = "image/png" ] && [ "$FORTUNE_OVERLAY_ENABLED" != true ]; then
@@ -1653,7 +1635,6 @@ _publish_wallpaper() {
         return 1
     }
 
-    # ---- 2. Postcondition: single frame ----
     local frames
     frames=$(_run_identify -format '%n' "$staged" 2>/dev/null) || frames=""
     if [ "$frames" != "1" ]; then
@@ -1662,7 +1643,6 @@ _publish_wallpaper() {
         return 1
     fi
 
-    # ---- 3. Overlay (optional) ----
     if [ "$FORTUNE_OVERLAY_ENABLED" = true ]; then
         if apply_fortune_overlay "$staged"; then
             echo "$(date) - [Publish] overlay applied" >> "$LOGFILE"
@@ -1671,14 +1651,12 @@ _publish_wallpaper() {
         fi
     fi
 
-    # ---- 4. Signal check ----
     if [ "$SIGNAL_EXIT_CODE" -ne 0 ]; then
         echo "$(date) - [Publish] signal pending; aborting" >> "$LOGFILE"
         rm -f "$staged" 2>/dev/null || true; _STAGED_FILE=""
         return 1
     fi
 
-    # ---- 5. Backup current (abort if fails) ----
     local prev_existed=false
     if [ -f "$WALLPAPER_CURRENT" ]; then
         prev_existed=true
@@ -1691,7 +1669,6 @@ _publish_wallpaper() {
         _PREV_FILE="$prev"
     fi
 
-    # ---- 6. Journal pending ----
     if ! _write_publish_journal "pending" "$_PREV_FILE" "$prev_existed" "$staged"; then
         echo "$(date) - [Publish] cannot write journal; ABORTING" >> "$LOGFILE"
         rm -f "$staged" "$prev" 2>/dev/null || true
@@ -1700,7 +1677,6 @@ _publish_wallpaper() {
     fi
     _PUBLISH_PENDING=true
 
-    # ---- 7. Atomic rename ----
     if ! mv -f -- "$staged" "$WALLPAPER_CURRENT"; then
         echo "$(date) - [Publish] atomic rename failed" >> "$LOGFILE"
         _PUBLISH_PENDING=false
@@ -1712,7 +1688,6 @@ _publish_wallpaper() {
     _STAGED_FILE=""
     _fsync_cache_dir
 
-    # ---- 8. Postcondition: published image valid ----
     if [ ! -s "$WALLPAPER_CURRENT" ] \
        || ! _run_identify -format '%w %h' "${WALLPAPER_CURRENT}[0]" >/dev/null 2>&1; then
         echo "$(date) - [Publish] published image invalid; rolling back" >> "$LOGFILE"
@@ -1720,30 +1695,19 @@ _publish_wallpaper() {
         return 1
     fi
 
-    # ---- 9. Apply to Plasma ----
     local plasma_ok=false
     if timeout --kill-after=2s "${PLASMA_APPLY_TIMEOUT}s" \
        plasma-apply-wallpaperimage "$WALLPAPER_CURRENT" {LOCK_FD}>&- >/dev/null 2>&1; then
         plasma_ok=true
     fi
 
-    # ---- 9a. Signal check after plasma-apply returns ----
-    # If a signal arrived during plasma-apply, do not proceed to commit;
-    # roll back so exit trap and next-startup recovery agree.
     if [ "$plasma_ok" = true ] && [ "$SIGNAL_EXIT_CODE" -ne 0 ]; then
         echo "$(date) - [Publish] signal during plasma-apply; rolling back" >> "$LOGFILE"
         _rollback_publication || true
         return 1
     fi
 
-    # ---- 10. Commit ----
     if [ "$plasma_ok" = true ]; then
-        # Persist `committed` BEFORE relaxing in-memory safety. If this
-        # write fails, the journal stays at `pending`; we deliberately
-        # KEEP `_PUBLISH_PENDING=true` so the exit trap will roll back —
-        # but we also do NOT delete the backup, and we do NOT clear
-        # anything. The next startup's recovery will make a conservative
-        # decision based on `pending`.
         if _update_publish_journal_state "committed"; then
             _PUBLISH_PENDING=false
             [ -n "$_PREV_FILE" ] && rm -f "$_PREV_FILE" 2>/dev/null || true
@@ -1753,9 +1717,6 @@ _publish_wallpaper() {
             fi
             return 0
         fi
-        # Cannot persist committed state. This is the C1 scenario:
-        # journal stays `pending`, backup preserved. Fail closed for
-        # subsequent startup logic by NOT clearing the journal.
         echo "$(date) - [Publish] FATAL: cannot persist committed state; journal stuck at pending" >> "$LOGFILE"
         echo "$(date) - [Publish] FATAL: next startup recovery may roll back (see journal)" >> "$LOGFILE"
         _PRESERVE_JOURNAL=true
@@ -1763,7 +1724,6 @@ _publish_wallpaper() {
         return 0
     fi
 
-    # ---- 11. Rollback ----
     echo "$(date) - [Publish] plasma-apply failed; initiating rollback" >> "$LOGFILE"
     _rollback_publication || true
     return 1
@@ -1777,7 +1737,6 @@ fetch_deviantart() {
 
     if ! _prepare_variety_pause; then
         echo "$(date) - [DeviantArt] Variety still running — aborting" >> "$LOGFILE"
-        [ "$_VARIETY_PAUSED_BY_SCRIPT" = true ] && _ensure_variety_running "DeviantArt"
         return 1
     fi
     local variety_was_running="$VARIETY_WAS_RUNNING"
@@ -1809,7 +1768,6 @@ fetch_deviantart() {
 
     if [ -z "$URL_LIST" ]; then
         advance_category
-        [ "$variety_was_running" = true ] && _ensure_variety_running "DeviantArt"
         return 1
     fi
 
@@ -1821,7 +1779,6 @@ fetch_deviantart() {
 
     if [ -z "$VALID_URLS" ]; then
         advance_category
-        [ "$variety_was_running" = true ] && _ensure_variety_running "DeviantArt"
         return 1
     fi
 
@@ -1855,7 +1812,6 @@ fetch_deviantart() {
     if [ -z "$RANDOM_URL" ]; then
         echo "$(date) - [DeviantArt] No eligible candidates (${small_skipped} skipped)" >> "$LOGFILE"
         advance_category
-        [ "$variety_was_running" = true ] && _ensure_variety_running "DeviantArt"
         return 1
     fi
 
@@ -1909,11 +1865,6 @@ fetch_deviantart() {
         rm -f "$WALLPAPER_FILE"; advance_category
     fi
 
-    if [ "$variety_was_running" = true ] && [ "$success" != true ]; then
-        _ensure_variety_running "DeviantArt"
-        echo "$(date) - [DeviantArt] Restarted Variety after failure" >> "$LOGFILE"
-    fi
-
     [ "$success" = true ] && return 0 || return 1
 }
 
@@ -1926,7 +1877,6 @@ fetch_pixabay() {
 
     if ! _prepare_variety_pause; then
         echo "$(date) - [Pixabay] Variety still running — aborting" >> "$LOGFILE"
-        [ "$_VARIETY_PAUSED_BY_SCRIPT" = true ] && _ensure_variety_running "Pixabay"
         return 1
     fi
     local variety_was_running="$VARIETY_WAS_RUNNING"
@@ -1948,7 +1898,6 @@ fetch_pixabay() {
             ;;
         *)
             advance_pixabay_query
-            [ "$variety_was_running" = true ] && _ensure_variety_running "Pixabay"
             return 1
             ;;
     esac
@@ -1956,7 +1905,6 @@ fetch_pixabay() {
     if printf '%s' "$api_url" | LC_ALL=C grep -q '[[:cntrl:]]'; then
         echo "$(date) - [Pixabay] API URL contains control chars; advancing" >> "$LOGFILE"
         advance_pixabay_query
-        [ "$variety_was_running" = true ] && _ensure_variety_running "Pixabay"
         return 1
     fi
 
@@ -1982,7 +1930,6 @@ fetch_pixabay() {
     if [ "$api_ok" != true ] || \
        ! jq -e 'type == "object" and (.hits | type == "array")' "$api_response_file" >/dev/null 2>&1; then
         rm -f "$api_response_file"; advance_pixabay_query
-        [ "$variety_was_running" = true ] && _ensure_variety_running "Pixabay"
         return 1
     fi
 
@@ -2003,7 +1950,6 @@ fetch_pixabay() {
     if [ -z "$hits" ]; then
         echo "$(date) - [Pixabay] No suitable images" >> "$LOGFILE"
         advance_pixabay_query
-        [ "$variety_was_running" = true ] && _ensure_variety_running "Pixabay"
         return 1
     fi
 
@@ -2028,7 +1974,6 @@ fetch_pixabay() {
 
     if [ -z "$chosen_id" ]; then
         advance_pixabay_query
-        [ "$variety_was_running" = true ] && _ensure_variety_running "Pixabay"
         return 1
     fi
 
@@ -2079,11 +2024,6 @@ fetch_pixabay() {
     else
         echo "$(date) - [Pixabay] Download failed after retries" >> "$LOGFILE"
         rm -f "$WALLPAPER_FILE"; advance_pixabay_query
-    fi
-
-    if [ "$variety_was_running" = true ] && [ "$success" != true ]; then
-        _ensure_variety_running "Pixabay"
-        echo "$(date) - [Pixabay] Restarted Variety after failure" >> "$LOGFILE"
     fi
 
     [ "$success" = true ] && return 0 || return 1

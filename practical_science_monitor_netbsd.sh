@@ -25,6 +25,12 @@ MAILER="msmtp"
 # 0 = only mail when there is at least one new item.
 MAIL_ON_EMPTY=0
 
+# --- desktop notifications ---
+# 1 = send notify-send for every new non-slop article; 0 = disable.
+NOTIFY_ENABLED=1
+# Set to 0 for default timeout, or e.g. 15000 / 0 if your desktop needs explicit timeout/persistence.
+NOTIFY_TIMEOUT=0
+
 SLOP_PAT="tiktok|lamborghini|supercar|gaming|celebrity|gossip|rumor|entertainment|fashion|luxury|brand|influencer|scandal"
 PRACTICAL="cured|eradicated|fda approved|fast-tracked|treatment|human trial|vaccine|sustainable|carbon-neutral"
 THEORETICAL="breakthrough|revolutionary|milestone|first ever|world first|discovery|astonishing|self-replicate|high-efficiency|unprecedented|mystery solved|new class of|rethinking|paradigm shift"
@@ -247,6 +253,60 @@ send_mail() {
     esac
 }
 
+# notify_article TAG TITLE LINK -> best-effort desktop notification with "Read Article" action
+notify_article() {
+    _tag=$1
+    _title=$2
+    _link=$3
+
+    [ "$NOTIFY_ENABLED" -eq 1 ] || return 0
+    command -v notify-send >/dev/null 2>&1 || return 0
+
+    _uid=$(id -u)
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "/run/user/${_uid}/bus" ]; then
+        DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${_uid}/bus"
+        export DBUS_SESSION_BUS_ADDRESS
+    fi
+    if [ -z "${WAYLAND_DISPLAY:-}" ] && [ -z "${DISPLAY:-}" ]; then
+        if [ -S "/run/user/${_uid}/wayland-0" ]; then
+            WAYLAND_DISPLAY="wayland-0"
+            export WAYLAND_DISPLAY
+        elif [ -S "/tmp/.X11-unix/X0" ]; then
+            DISPLAY=":0"
+            export DISPLAY
+        fi
+    fi
+    [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || return 0
+
+    _urg="low"
+    _prefix="Science RSS"
+    case "$_tag" in
+        BREAKTHROUGH) _urg="critical"; _prefix="🔥 BREAKTHROUGH" ;;
+        PRACTICAL)    _urg="normal";   _prefix="🛠 PRACTICAL" ;;
+    esac
+
+    (
+        if [ "${NOTIFY_TIMEOUT:-0}" -gt 0 ] 2>/dev/null; then
+            _act=$(notify-send -u "$_urg" -a "Science RSS" -t "$NOTIFY_TIMEOUT" \
+                --hint=int:transient:0 \
+                --action="open=Read Article" \
+                "${_prefix}: ${_title}" "$_link" 2>/dev/null)
+        elif [ "${NOTIFY_TIMEOUT:-0}" -eq 0 ] 2>/dev/null; then
+            _act=$(notify-send -u "$_urg" -a "Science RSS" -t 0 \
+                --hint=int:transient:0 \
+                --action="open=Read Article" \
+                "${_prefix}: ${_title}" "$_link" 2>/dev/null)
+        else
+            _act=$(notify-send -u "$_urg" -a "Science RSS" \
+                --action="open=Read Article" \
+                "${_prefix}: ${_title}" "$_link" 2>/dev/null)
+        fi
+        if [ "$_act" = "open" ] && command -v xdg-open >/dev/null 2>&1; then
+            xdg-open "$_link" >/dev/null 2>&1
+        fi
+    ) &
+}
+
 # curl_get URL ACCEPT -> sets $meta ("code|content-type") and $rc; body in $TMPD/body
 curl_get() {
     meta=$(curl -sSL $COMP \
@@ -313,8 +373,9 @@ while read -r URL MODE; do
         if printf '%s\n' "- ${LABEL}${MD_TITLE} [Link](${LINK})" >> "$LOGSEQ_JOURNAL"; then
             if printf '%s | %s | %s | %s\n' "$(date '+%Y-%m-%d %H:%M')" "$TAG" "$TITLE" "$LINK" \
                     >> "$HISTORY_FILE"; then
-                # Only queue for email after both journal and history succeeded.
+                # Only queue for email/notify after both journal and history succeeded.
                 printf -- '- %s%s [Link](%s)\n' "$LABEL" "$TITLE" "$LINK" >> "$DIGEST"
+                notify_article "$TAG" "$TITLE" "$LINK"
             else
                 log "HISTORY WRITE FAILED: $LINK"; wfail=$((wfail+1))
             fi
