@@ -76,6 +76,17 @@
 #             honours it (=> RESTART REQUIRED notification); main() skips
 #             fetch/update while the marker is valid for the current boot, so
 #             the same transaction is no longer re-staged every hour.
+#   [FIX 149] Notification completeness: several silent-degradation paths
+#             now also raise a desktop notification. Specifically:
+#               - verify_system_health DEGRADED (rc=2) notifies
+#               - run_updates cleanup failures notify (normal)
+#               - fetch_pending_updates failure notifies (normal)
+#               - FALLBACK-OK notifies (critical) — primary pipeline broken
+#               - SKIP due to no-sudo notifies (critical)
+#               - alert_failure uses persistent timeout (0)
+#             check_disk now distinguishes "could not determine" (rc=2)
+#             from "low space" (rc=1); main() emits distinct notifications
+#             rather than misreporting an unreadable mount as low space.
 # ============================================================================
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.local/bin"
@@ -282,7 +293,8 @@ notify_with_list() {
     notify-send -u "${3:-normal}" -t "${4:-0}" "Auto Update: $1" "$plain" 2>/dev/null && return 0
     return 0
 }
-alert_failure() { log "ALERT: $1"; notify "$1" critical; }
+# [FIX 149] Persistent timeout so a critical alert is not missed.
+alert_failure() { log "ALERT: $1"; notify "$1" critical 0; }
 
 system_up_to_date() {
     local now=$(date +%s) last_log=0
@@ -380,18 +392,19 @@ check_package_lock() {
     return 0
 }
 
+# [FIX 149] Distinguish "could not determine" (rc=2) from "low space" (rc=1).
 check_disk() {
     local avail min_bytes=$(( MIN_DISK_SPACE_GB * 1024 * 1024 * 1024 ))
     avail=$(df -B1 --output=avail / 2>/dev/null | tail -1 | tr -dc '0-9')
-    [[ -z "$avail" || ! "$avail" =~ ^[0-9]+$ ]] && { log "Could not determine / disk space"; return 1; }
+    [[ -z "$avail" || ! "$avail" =~ ^[0-9]+$ ]] && { log "Could not determine / disk space"; return 2; }
     [[ "$avail" -lt "$min_bytes" ]] && { log "Low disk on /: $((avail/1024/1024))MB"; return 1; }
     if [[ -d /boot ]]; then
         local bt brc=0
         bt=$(findmnt -n -o TARGET /boot 2>/dev/null) || brc=$?
-        [[ $brc -ne 0 || -z "$bt" ]] && { log "Could not determine /boot mount"; return 1; }
+        [[ $brc -ne 0 || -z "$bt" ]] && { log "Could not determine /boot mount"; return 2; }
         if [[ "$bt" != "/" ]]; then
             avail=$(df -B1 --output=avail /boot 2>/dev/null | tail -1 | tr -dc '0-9')
-            [[ -z "$avail" || ! "$avail" =~ ^[0-9]+$ ]] && { log "Could not determine /boot space"; return 1; }
+            [[ -z "$avail" || ! "$avail" =~ ^[0-9]+$ ]] && { log "Could not determine /boot space"; return 2; }
             local bmin=$(( MIN_BOOT_SPACE_GB * 1024 * 1024 * 1024 ))
             [[ "$avail" -lt "$bmin" ]] && { log "Low disk on /boot: $((avail/1024/1024))MB"; return 1; }
         fi
@@ -403,7 +416,7 @@ check_disk() {
         if [[ $efi_rc -eq 0 && -n "$efi_target" ]]; then
             avail=$(df -B1 --output=avail /boot/efi 2>/dev/null | tail -1 | tr -dc '0-9')
             if [[ -z "$avail" || ! "$avail" =~ ^[0-9]+$ ]]; then
-                log "Could not determine /boot/efi space - blocking"; return 1
+                log "Could not determine /boot/efi space - blocking"; return 2
             fi
             local efi_min=$(( 32 * 1024 * 1024 ))
             if [[ "$avail" -lt "$efi_min" ]]; then
@@ -467,7 +480,7 @@ can_notify_warning() {
     local t=$(<"$f"); [[ ! "$t" =~ ^[0-9]+$ ]] && t=0
     if [[ $(( $(date +%s) - t )) -gt 86400 ]]; then
 		return 0
-	else 
+	else
 		return 1
 	fi
 }
@@ -664,6 +677,8 @@ verify_system_health() {
         fi
     elif [[ $diag_failed -eq 1 ]]; then
         log "Post-update verification: DEGRADED"
+        # [FIX 149] Blind health system is exactly when the user needs to know.
+        notify "Post-update verification DEGRADED — health checks incomplete" critical 0
     else
         log "Post-update verification: HEALTHY"
     fi
@@ -1198,7 +1213,11 @@ run_updates() {
         [[ ${PIPESTATUS[0]} -ne 0 ]] && { LAST_CLEANUP_FAILED=true; LAST_CLEANUP_ACTIONS+="flatpak-uninstall-system "; }
         run_with_timeout "$TIMEOUT_SECONDS" flatpak uninstall --user --unused -y 2>&1 | tee -a "$LOGFILE"
         [[ ${PIPESTATUS[0]} -ne 0 ]] && { LAST_CLEANUP_FAILED=true; LAST_CLEANUP_ACTIONS+="flatpak-uninstall-user "; }
-        [[ "$LAST_CLEANUP_FAILED" == "true" ]] && log "WARNING: cleanup failures: $LAST_CLEANUP_ACTIONS"
+        # [FIX 149] Surface cleanup failures so a slowly-filling disk is not silent.
+        [[ "$LAST_CLEANUP_FAILED" == "true" ]] && {
+            log "WARNING: cleanup failures: $LAST_CLEANUP_ACTIONS"
+            notify "Auto-update: cleanup failures ($LAST_CLEANUP_ACTIONS)" normal 0
+        }
     fi
 
     MUTATING_IN_PROGRESS=false
@@ -1311,7 +1330,14 @@ main() {
             can_notify_restored && { notify "Internet restored" critical 5000; update_restored_timestamp; }
         fi
 
-        if ! check_disk; then
+        # [FIX 149] Distinguish "could not determine" (rc=2) from "low space".
+        local drc=0
+        check_disk; drc=$?
+        if [[ $drc -eq 2 ]]; then
+            log "Disk check inconclusive, retry ${rd}s"; smart_sleep "$rd"
+            alert_failure "Could not determine disk space — auto-update retrying in ${rd}s..."
+            rd=$(( rd * 2 > md ? md : rd * 2 )); continue
+        elif [[ $drc -ne 0 ]]; then
             log "Disk check failed, retry ${rd}s"; smart_sleep "$rd"
             alert_failure "Low disk space! Auto-update retrying in ${rd}s..."
             rd=$(( rd * 2 > md ? md : rd * 2 )); continue
@@ -1329,6 +1355,8 @@ main() {
             log "Update already staged; waiting for reboot (skipping fetch/update)"
         elif ! fetch_pending_updates; then
             log "Fetch failed; skipping cycle"
+            # [FIX 149] A silent no-op is indistinguishable from "up to date".
+            notify "Auto-update: update check failed; cycle skipped" normal 0
             write_history_row "SKIP" "NOT-RUN" "SKIP" "no" 0 0
         elif updates_available; then
             local dc=0 fc=0
@@ -1344,6 +1372,8 @@ main() {
                     tx="DRY-RUN"; log "Dry-run completed"
                 elif [[ "${LAST_FALLBACK_USED:-false}" == "true" ]]; then
                     tx="FALLBACK-OK"; log "Fallback completed; nobara-sync did not succeed"
+                    # [FIX 149] Primary pipeline is broken; user should know.
+                    notify "nobara-sync failed; dnf fallback succeeded" critical 0
                 else
                     tx="OK"; log "Update cycle completed"
                 fi
@@ -1354,6 +1384,9 @@ main() {
             else
                 if [[ "${LAST_DNF_EXIT:-}" == "locked" || "${LAST_DNF_EXIT:-}" == "locked-by-other" || "${LAST_DNF_EXIT:-}" == "no-sudo" ]]; then
                     tx="SKIP"; log "Cycle skipped (${LAST_DNF_EXIT})"
+                    # [FIX 149] no-sudo is a hard misconfiguration; alert.
+                    [[ "${LAST_DNF_EXIT:-}" == "no-sudo" ]] && \
+                        notify "Auto-update: sudo unavailable; cycle skipped" critical 0
                 else
                     tx="FAIL"; log "Cycle failed (dnf=${LAST_DNF_EXIT:-?} orig=${LAST_ORIGINAL_DNF_EXIT:-?} flatpak=${LAST_FLATPAK_EXIT:-?})"
                 fi
