@@ -1,0 +1,26 @@
+
+# Runtime data / logs
+*.db
+*.log
+*.jsonl
+*.heartbeat
+*.lock
+seen_jobs.txt
+jobs_seen.txt
+
+# Generated reports
+results*.xml
+results*.html
+report*.html
+response.html
+
+# Generated script dumps
+all_scripts*.txt
+all_scripts*.sh
+combined_output.txt
+
+# Junk files
+=
+
+# Runtime-only dirs
+cache/
