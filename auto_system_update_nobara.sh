@@ -87,6 +87,9 @@
 #             check_disk now distinguishes "could not determine" (rc=2)
 #             from "low space" (rc=1); main() emits distinct notifications
 #             rather than misreporting an unreadable mount as low space.
+#   [FIX 150] Deduplicate DNF5 check-update output, exclude kernel-headers
+#             from dnf_list (keeping dropped-row accounting aligned), and
+#             pass --exclude=kernel-headers to FALLBACK_CMD.
 # ============================================================================
 
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:${HOME}/.local/bin"
@@ -868,7 +871,7 @@ quick_verify() {
     return $issues
 }
 
-# ================= FETCH UPDATES (FIX 147) =================
+# ================= FETCH UPDATES (FIX 147, FIX 150) =================
 fetch_pending_updates() {
     check_package_lock || { log "Package manager active; skipping fetch"; return 1; }
 
@@ -898,17 +901,30 @@ fetch_pending_updates() {
     esac
 
     if (( dnf_rc == 0 || dnf_rc == 100 )); then
-        if ! awk -v pat="\\.(${ALLOWED_ARCHS})$" 'NF >= 3 && $1 ~ pat { print $1 " (" $2 ")" }' "$tmp" \
-                >"$LISTS_DIR/dnf_list.new" 2>/dev/null; then
+        # [FIX 150] Deduplicate DNF5 continuation lines and exclude kernel-headers.
+        if ! awk -v pat="\\.(${ALLOWED_ARCHS})$" '
+            NF >= 3 && $1 ~ pat && $1 !~ /^kernel-headers\./ {
+                line = $1 " (" $2 ")"
+                if (!seen[line]++) print line
+            }
+        ' "$tmp" >"$LISTS_DIR/dnf_list.new" 2>/dev/null; then
             log "ERROR: dnf parser write failed"; rm -f "$LISTS_DIR/dnf_list.new"; rc=1
         else
-            local pc=0 cr=0 mr=0
+            local pc=0 cr=0 mr=0 raw_headers=0
             pc=$(wc -l < "$LISTS_DIR/dnf_list.new" 2>/dev/null || echo 0)
             if (( dnf_rc == 100 )); then
-                cr=$(awk 'NF >= 3 && $1 ~ /\.[a-z0-9_]+$/ { n++ } END { print n+0 }' "$tmp")
+                raw_headers=$(awk 'NF >= 3 && $1 ~ /^kernel-headers\./ { n++ } END { print n+0 }' "$tmp")
+                cr=$(awk '
+                    NF >= 3 && $1 ~ /\.[a-z0-9_]+$/ && $1 !~ /^kernel-headers\./ {
+                        line = $1 " (" $2 ")"
+                        if (!seen[line]++) n++
+                    }
+                    END { print n+0 }
+                ' "$tmp")
                 mr=$(( cr - pc ))
             fi
-            if (( dnf_rc == 100 )) && [[ "$pc" -eq 0 ]]; then
+            [[ "$raw_headers" -gt 0 ]] && log "Ignoring $raw_headers kernel-headers entry/entries in check-update"
+            if (( dnf_rc == 100 )) && [[ "$pc" -eq 0 && "$raw_headers" -eq 0 ]]; then
                 log "WARNING: DNF reported updates but parser found none"
                 head -10 "$tmp" | while IFS= read -r l; do log_raw "  RAW: $l"; done
                 rc=1; rm -f "$LISTS_DIR/dnf_list.new"
@@ -1113,8 +1129,10 @@ run_updates() {
          && grep -qiE 'package conflicts prevent|nothing provides' "$TSYNC"; then
         log "WARNING: package conflict; fallback: ${FALLBACK_CMD[*]}"
         LAST_FALLBACK_USED=true
+        # [FIX 150] Exclude kernel-headers from fallback distro-sync.
         run_with_timeout "$TIMEOUT_SECONDS" sudo -n "${FALLBACK_CMD[@]}" \
-            --exclude=nobara-updater --exclude=drm-awaiter 2>&1 | tee -a "$LOGFILE" > "$TSYNC"
+            --exclude=nobara-updater --exclude=drm-awaiter --exclude=kernel-headers \
+            2>&1 | tee -a "$LOGFILE" > "$TSYNC"
         DNF_EXIT=${PIPESTATUS[0]}
         log_raw "Fallback exit: $DNF_EXIT (original $LAST_ORIGINAL_DNF_EXIT)"
         [[ $DNF_EXIT -eq 124 ]] && log_raw "WARNING: fallback exit 124 (consistent with timeout)"
