@@ -26,7 +26,7 @@ Step 4 — re-estimate for real traffic.
     Lower prevalence → precision falls and flag rate falls.
     Higher prevalence → precision rises and flag rate rises.
     Conditional miss rate stays the same, but absolute misses grow
-    with prevalence (2.5% × more defective records).
+    with prevalence (miss_rate × more defective records).
 
 Step 5 — say the verdict, name the failures, name what flips it.
 
@@ -34,7 +34,7 @@ Step 6 — print the rest as backup (specificity, NPV, accuracy, F1, break-evens
 
 PSEUDOCODE (for engineers)
 --------------------------
-LOAD rows from CSV / JSON        # or built-in pre-read sample if no file
+LOAD rows from CSV / JSON        # or built-in synthetic sample if no file
 DETECT truth_col, pred_col       # skip text columns, require binary-like
 
 FOR each row:
@@ -60,13 +60,11 @@ PRINT verdict          # silent miss, false-alarm flood, production, flip-to-rea
 PRINT supporting       # specificity, fpr, fdr, npv, accuracy, f1
 PRINT break-evens      # tn/fn, fp/tp
 
-IF no file given: assert known pre-read values (39, 41, 1, 19)
+IF no file given: assert synthetic known-answer values (24, 16, 6, 54)
 
 Usage:
-  python decision_rates.py                    # self-check on pre-read numbers
-  python decision_rates.py practice.csv       # practice file
-  python decision_rates.py drill1.csv         # second dataset
-  python decision_rates.py their_file.csv     # live — panel's file
+  python decision_rates.py                    # self-check on synthetic sample
+  python decision_rates.py their_file.csv     # evaluate any CSV / JSON
 """
 import sys, math, csv, json
 
@@ -95,11 +93,11 @@ TEXT_KEYS = ("note","notes","text","desc","description","comment",
 # ============================================================
 def load(path):
     if path is None:
-        rows = ([{"expert_label":"defective","checker_flagged":"flagged"}]*39 +
-                [{"expert_label":"clean","checker_flagged":"flagged"}]*41 +
-                [{"expert_label":"defective","checker_flagged":"pass"}]*1 +
-                [{"expert_label":"clean","checker_flagged":"pass"}]*19)
-        return rows, "pre-read self-check (TP=39 FP=41 FN=1 TN=19)"
+        rows = ([{"expert_label":"defective","checker_flagged":"flagged"}]*24 +
+                [{"expert_label":"clean","checker_flagged":"flagged"}]*16 +
+                [{"expert_label":"defective","checker_flagged":"pass"}]*6 +
+                [{"expert_label":"clean","checker_flagged":"pass"}]*54)
+        return rows, "synthetic known-answer self-check (TP=24 FP=16 FN=6 TN=54)"
     if path.lower().endswith(".json"):
         with open(path, encoding="utf-8") as f:
             return json.load(f), path
@@ -278,7 +276,7 @@ def report(rows, source, prod_prev=PROD_PREV):
           f"or escalate. This raises precision at real-world defect rates.")
     print(f"  3. Cut the review load to what the team can carry — the same "
           f"false-alarm fix plus a threshold tune.")
-          
+
     # ---- supporting ----
     print("\n--- SUPPORTING — Q&A backup (not decision rates) ---")
     print(f"  Specificity : {pct(_safe(tn, tn+fp)):>8s}   "
@@ -311,8 +309,8 @@ if __name__ == "__main__":
     rows, src = load(path)
     tp, fp, fn, tn = report(rows, src)
     if path is None:
-        assert (tp, fp, fn, tn) == (39, 41, 1, 19)
-        assert abs(_safe(tp, tp+fn) - 0.975) < 1e-9
-        assert abs(_safe(tp, tp+fp) - 0.4875) < 1e-4
-        assert abs(_safe(tp+tn, tp+fp+fn+tn) - 0.58) < 1e-9
+        assert (tp, fp, fn, tn) == (24, 16, 6, 54)
+        assert abs(_safe(tp, tp+fn) - 0.8) < 1e-9
+        assert abs(_safe(tp, tp+fp) - 0.6) < 1e-4
+        assert abs(_safe(tp+tn, tp+fp+fn+tn) - 0.78) < 1e-9
         print("\n[OK] known-answer self-check passed")
